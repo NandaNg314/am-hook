@@ -25,7 +25,15 @@ export const ICON = {
   album: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/></svg>',
   link: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 14a4 4 0 0 0 5.66 0l3-3a4 4 0 0 0-5.66-5.66l-1 1"/><path d="M14 10a4 4 0 0 0-5.66 0l-3 3a4 4 0 0 0 5.66 5.66l1-1"/></svg>',
   apple: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6"/><path d="M20 4 11 13"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>',
+  // 区域检测（region-check-dialog.mjs）：地球
+  globe: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a14 14 0 0 1 0 18a14 14 0 0 1 0-18"/></svg>',
 };
+
+/** 打开「区域检测」对话框（只在需要时加载），options 见 openRegionCheckDialog */
+export async function openRegionCheck(options) {
+  const { openRegionCheckDialog } = await import('./region-check-dialog.mjs');
+  return openRegionCheckDialog(options);
+}
 
 function el(tag, props = {}, ...children) {
   const node = Object.assign(document.createElement(tag), props);
@@ -137,6 +145,7 @@ export function songEntry(track, country, context = {}) {
     albumHref: context.albumHref || (a.albumName ? albumPathOf(track) : ''),
     artwork: artUrl(a.artwork || context.artwork, 600),
     duration: a.durationInMillis || 0,
+    hasLyrics: a.hasLyrics,
   };
 }
 

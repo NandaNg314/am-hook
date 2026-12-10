@@ -176,6 +176,8 @@ button { cursor: pointer; }
 .alert[hidden] { display: none; }
 .alert.info { color: var(--info); background: var(--info-soft); border-color: color-mix(in srgb, var(--info) 35%, transparent); }
 .alert.error { color: var(--error); background: var(--error-soft); border-color: color-mix(in srgb, var(--error) 38%, transparent); }
+/* 提示末尾的操作（如专辑页的「区域检测」） */
+.alert-action { padding: 0; border: 0; background: none; color: inherit; font: inherit; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
 
 .badge {
   height: 22px; padding: 0 8px; display: inline-flex; align-items: center; border-radius: 6px;
@@ -2540,3 +2542,98 @@ body.lyrics-open { overflow: hidden; }
   color: #fff;
 }
 .announce-btn.primary:hover { background: #0077ed; }
+
+/* ==================== 专辑区域检测对话框（views/region-check-dialog.mjs） ==================== */
+.rc-dialog {
+  width: min(640px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+  max-height: min(720px, calc(100dvh - 40px));
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+}
+.rc-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  animation: menu-in .14s ease-out;
+}
+.rc-dialog::backdrop { background: rgba(0, 0, 0, .45); }
+.rc-head { display: flex; align-items: center; gap: 12px; padding: 18px 18px 12px; min-width: 0; }
+.rc-art { flex: 0 0 56px; width: 56px; height: 56px; border-radius: 8px; object-fit: cover; background: var(--surface-3); }
+.rc-art[hidden] { display: none; }
+.rc-titles { flex: 1; min-width: 0; }
+.rc-title { margin: 0; overflow: hidden; font-size: 17px; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
+.rc-sub { margin: 2px 0 0; overflow: hidden; color: var(--muted); font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
+.rc-head-meta { margin: 3px 0 0; color: var(--faint); font-size: 12px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.rc-help { margin: 0 18px 12px; color: var(--muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.rc-options { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 18px; padding: 0 18px 12px; }
+.rc-option { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; cursor: pointer; }
+.rc-option input { flex: 0 0 auto; width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
+/* wrapper-lite 账号地区的结论 */
+.rc-key { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 0 18px 12px; font-size: 12px; min-width: 0; }
+.rc-key[hidden] { display: none; }
+.rc-key-label { color: var(--muted); }
+.rc-key-status { margin-left: 6px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.rc-key-status.is-ok { color: var(--ok); }
+.rc-key-status.is-warn { color: var(--warn); }
+.rc-key-status.is-info { color: var(--info); }
+.rc-key-status.is-bad { color: var(--error); }
+.rc-key-status.is-muted { color: var(--faint); }
+.rc-tools { display: flex; align-items: center; gap: 8px; padding: 8px 18px; border-top: 1px solid var(--line); font-size: 13px; min-width: 0; }
+.rc-count { flex: 1; min-width: 0; color: var(--muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.rc-count.is-bad { color: var(--error); }
+.rc-body { flex: 1; min-height: 80px; min-width: 0; padding: 6px 18px 12px; overflow-y: auto; overflow-x: hidden; border-top: 1px solid var(--line); }
+.rc-body[hidden] { display: none; }
+.rc-section { padding: 8px 0; min-width: 0; }
+.rc-section + .rc-section { border-top: 1px solid color-mix(in srgb, var(--line) 60%, transparent); }
+.rc-section-head { padding: 2px 0; font-size: 13px; font-weight: 600; cursor: pointer; }
+.rc-section.is-full .rc-section-head { color: var(--ok); }
+.rc-section.is-partial .rc-section-head { color: var(--warn); }
+.rc-section.is-edition .rc-section-head, .rc-section.is-pre .rc-section-head { color: var(--info); }
+.rc-section.is-none .rc-section-head, .rc-section.is-error .rc-section-head { color: var(--error); }
+.rc-group { display: grid; gap: 6px; min-width: 0; padding: 6px 0 2px 14px; font-size: 12px; }
+.rc-group-label { color: var(--muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.rc-group-label a { color: var(--accent); }
+.rc-group-label.rc-error { color: var(--error); }
+.rc-missing { min-width: 0; }
+.rc-missing summary { color: var(--muted); cursor: pointer; }
+.rc-missing ul { margin: 4px 0 0; padding-left: 18px; color: var(--muted); overflow-wrap: anywhere; }
+.rc-chips { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; }
+.rc-chip {
+  display: inline-flex; align-items: center; max-width: 100%; min-height: 24px; padding: 0 8px;
+  border: 1px solid transparent; border-radius: 6px; background: var(--surface-2); color: var(--text);
+  font-size: 12px; text-decoration: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+a.rc-chip:hover { background: var(--surface-3); }
+.rc-chip.is-wrapper { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.rc-chip.is-current { border-color: var(--line-strong); }
+.rc-empty { padding: 12px 0; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+.rc-empty p { margin: 0 0 6px; }
+.rc-empty a { color: var(--accent); }
+.rc-foot { display: flex; justify-content: flex-end; gap: 10px; padding: 12px 18px 16px; border-top: 1px solid var(--line); }
+.rc-foot button {
+  min-height: 36px; padding: 0 18px; border-radius: 10px; font-size: 14px; font-weight: 600;
+  transition: background .15s ease, border-color .15s ease, transform .15s cubic-bezier(.22, 1, .36, 1);
+}
+.rc-foot button:active:not(:disabled) { transform: scale(.98); }
+.rc-btn-secondary { border: 1px solid var(--line-strong); background: none; color: var(--text); }
+.rc-btn-secondary:hover:not(:disabled) { background: var(--surface-3); }
+.rc-btn-secondary:disabled { opacity: .45; cursor: default; }
+.rc-btn-primary { border: 0; background: var(--accent); color: #fff; }
+.rc-btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
+.rc-btn-primary:disabled { opacity: .5; cursor: default; }
+@media (max-width: 483px) {
+  .rc-dialog { width: calc(100vw - 16px); max-width: calc(100vw - 16px); }
+  .rc-head { padding: 14px 14px 10px; }
+  .rc-help { margin: 0 14px 10px; }
+  .rc-options, .rc-key { padding: 0 14px 10px; }
+  .rc-tools { padding: 8px 14px; }
+  .rc-body { padding: 6px 14px 10px; }
+  .rc-foot { gap: 8px; padding: 10px 14px 14px; }
+  .rc-foot button { flex: 1 1 auto; min-width: 0; padding: 0 10px; font-size: 13px; white-space: nowrap; }
+  .rc-group { padding-left: 0; }
+}

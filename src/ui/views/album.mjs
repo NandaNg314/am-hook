@@ -1,5 +1,5 @@
 // 专辑页（/https://music.apple.com/{cc}/album/{slug}/{id}），由 app.mjs 挂载
-import { createActions, playable, targetOf, normalizeArtistName, toSimplified, isChineseArtistAlias, isChineseGenre } from './actions.mjs';
+import { createActions, ICON as ACTION_ICON, openRegionCheck, playable, targetOf, normalizeArtistName, toSimplified, isChineseArtistAlias, isChineseGenre } from './actions.mjs';
 import { createDetailHeader } from './detail-header.mjs';
 import { downloadDecryptedTrack, saveBlob, saveTextFile, fetchSongMeta } from './local-download.mjs';
 
@@ -17,6 +17,7 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
   const linkMatch = pageUrl.match(/music\.apple\.com\/([a-z]{2})\/album\/(?:([^/?#]+)\/)?(\d+)/i) || [];
   const country = (linkMatch[1] || 'us').toLowerCase();
   const albumId = linkMatch[3];
+  const albumSlug = linkMatch[2] || '';
 
   // 带 ?i= 的专辑分享链接指向其中一首歌：与官网一样打开专辑页，选中该曲目并滚动到它
   const trackParam = url.searchParams.get('i');
@@ -34,7 +35,26 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
   root.querySelector('.detail-actions').append(Object.assign(document.createElement('span'), { className: 'detail-extra' }));
   // 喜爱（与 Apple Music 相同，喜爱即加入资料库）
   const favoriteToggle = actions.favoriteButton(libraryTarget);
-  root.querySelector('.detail-extra').append(libraryToggle.button, favoriteToggle.button);
+  /** 区域检测（region-check-dialog.mjs）；专辑加载失败时 album 为 null，标题等取自查到的地区 */
+  function checkRegions() {
+    if (!albumId) return;
+    openRegionCheck({ id: albumId, country, resource: album, tracks, slug: albumSlug, toast, signal }).catch((err) => toast(err.message));
+  }
+  const regionCheckBtn = Object.assign(document.createElement('button'), {
+    id: 'region-check-btn',
+    className: 'detail-circle-btn',
+    type: 'button',
+    innerHTML: ACTION_ICON.globe,
+    disabled: !albumId,
+  });
+  function syncRegionCheckBtn() {
+    const label = t('rc.button');
+    regionCheckBtn.title = label;
+    regionCheckBtn.setAttribute('aria-label', label);
+  }
+  syncRegionCheckBtn();
+  regionCheckBtn.addEventListener('click', checkRegions);
+  root.querySelector('.detail-extra').append(libraryToggle.button, favoriteToggle.button, regionCheckBtn);
   let rows = new Map();
   let notesExpanded = false;
   let loadToken = 0;
@@ -52,8 +72,9 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
   }
 
   let alertState = null;
-  function showAlert(kind, message) {
-    alertState = message ? { kind, message } : null;
+  /** action：提示末尾的按钮 { label(), onClick }（如「区域检测」） */
+  function showAlert(kind, message, action = null) {
+    alertState = message ? { kind, message, action } : null;
     renderAlert();
   }
   function renderAlert() {
@@ -72,7 +93,14 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
     } else {
       a.textContent = msg;
     }
+    const action = alertState.action;
+    if (action) {
+      const button = el('button', { type: 'button', className: 'alert-action', textContent: action.label() });
+      button.addEventListener('click', action.onClick);
+      a.append(' ', button);
+    }
   }
+  const regionAction = { label: () => t('rc.button'), onClick: () => checkRegions() };
 
   /* ---------- amp-api：与 music.apple.com 专辑页相同的 albums 请求，经服务端 /amp 代理 ---------- */
   // l 按地区支持的语言选择，见 AmI18n.catalogLang
@@ -453,12 +481,17 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
       album = next;
       tracks = list.filter((track) => track.attributes);
       render();
-      showAlert('', '');
+      // 本地区只上架了部分曲目时（曲目关系里只有能播放的几首，trackCount 不变），提示并给出区域检测
+      const total = Math.max(next.attributes.trackCount || 0, tracks.length);
+      const ok = tracks.filter(playable).length;
+      if (ok < total) showAlert('info', () => t('rc.partialHere', { n: ok, total }), regionAction);
+      else showAlert('', '');
       if ($('batch-gofile-btn')) $('batch-gofile-btn').disabled = !tracks.length;
       if ($('batch-dl-btn')) $('batch-dl-btn').disabled = !tracks.length;
     } catch (err) {
       if (token !== loadToken || signal.aborted) return;
-      showAlert('error', () => t('album.failed', { msg: err.message }));
+      // 多半是本地区没有这张专辑（404）：去其他地区找
+      showAlert('error', () => t('album.failed', { msg: err.message }), albumId ? regionAction : null);
     }
   }
 
@@ -518,6 +551,7 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
 
   // 切换语言：名称、简介和货架标题由 amp-api 按语言返回，重新获取
   onLangChange(() => {
+    syncRegionCheckBtn();
     renderCustomAlbumI18n();
     renderAlert();
     if (album) render();
@@ -1162,7 +1196,10 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
               ? album.attributes.artwork.url.replace('{w}', 600).replace('{h}', 600).replace('{c}', 'bb').replace('{f}', 'jpg')
               : '',
             isChinese: false,
+            hasLyrics: attr.hasLyrics,
           };
+        } else if (songMeta.hasLyrics === undefined && attr.hasLyrics !== undefined) {
+          songMeta.hasLyrics = attr.hasLyrics;
         }
 
         const normArtist = normalizeArtistName(songMeta.artist || attr.artistName || '');

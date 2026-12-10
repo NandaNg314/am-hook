@@ -1704,6 +1704,276 @@ function splitFilesBySize(files, maxBytes = TG_MEDIA_GROUP_MAX_BYTES, maxCount =
   return groups;
 }
 
+// ==================== Telegram 频控解析与每聊滑动窗口节流器 ====================
+
+/**
+ * 群组/媒体组发送节流参数（可通过环境变量覆盖）：
+ * - TG_MEDIA_GROUP_INTERVAL_MS: 同一会话连续两次 sendMediaGroup 完成到下次开始之间的最小间隔（默认 4000ms）
+ * - TG_GROUP_WINDOW_MS: 群组滑动窗口时长（默认 62000ms，比 60s 多留 2s 时钟余量）
+ * - TG_GROUP_MAX_MSGS_PER_WINDOW: 群组单窗口最大消息条数（默认 18，在 Telegram 20条/分钟硬限下留 2 条安全余量）
+ */
+const TG_MEDIA_GROUP_INTERVAL_MS = (() => {
+  const raw = parseInt(process.env.TG_MEDIA_GROUP_INTERVAL_MS || '4000', 10);
+  return Number.isFinite(raw) && raw >= 0 ? raw : 4000;
+})();
+const TG_GROUP_WINDOW_MS = (() => {
+  const raw = parseInt(process.env.TG_GROUP_WINDOW_MS || '62000', 10);
+  return Number.isFinite(raw) && raw > 0 ? raw : 62000;
+})();
+const TG_GROUP_MAX_MSGS_PER_WINDOW = (() => {
+  const raw = parseInt(process.env.TG_GROUP_MAX_MSGS_PER_WINDOW || '18', 10);
+  return Number.isFinite(raw) && raw > 0 ? raw : 18;
+})();
+
+/**
+ * 结构化解析 Telegram 速率限制错误。
+ * 同时兼容：
+ * 1) 标准 HTTP 429 (`parameters.retry_after`)；
+ * 2) `sendMediaGroup` 返回的 400 Bad Request 内嵌频控描述，例如：
+ *    `Bad Request: failed to send message #1 with the error message "Too Many Requests: retry after 8"`
+ *    或 `FLOOD_WAIT_12`。
+ * @param {object|string|null|undefined} data Telegram API JSON 响应或错误文本
+ * @returns {{ retryAfter: number, failedMsgIndex: number|null } | null}
+ */
+function parseTelegramRateLimit(data) {
+  if (!data) return null;
+  const isStr = typeof data === 'string';
+  const desc = isStr ? data : String(data.description || '');
+
+  const MAX_RETRY_AFTER_SEC = 86400; // 钳制上限 24h，防止超大值溢出 Node.js 32-bit setTimeout 成 1ms 死循环
+  let retryAfter = null;
+  if (!isStr && data.parameters && data.parameters.retry_after !== undefined && data.parameters.retry_after !== null) {
+    const n = Number(data.parameters.retry_after);
+    if (Number.isFinite(n) && n >= 0) {
+      retryAfter = Math.min(MAX_RETRY_AFTER_SEC, Math.max(1, Math.ceil(n)));
+    }
+  }
+  if (retryAfter === null && desc) {
+    const m = desc.match(/retry\s+after\s+(\d+)/i) || desc.match(/FLOOD_WAIT_(\d+)/i);
+    if (m) {
+      const n = parseInt(m[1], 10);
+      if (Number.isFinite(n) && n >= 0) {
+        retryAfter = Math.min(MAX_RETRY_AFTER_SEC, Math.max(1, n));
+      }
+    }
+  }
+  if (retryAfter === null && !isStr && Number(data.error_code) === 429) {
+    retryAfter = 5;
+  }
+  if (retryAfter === null) return null;
+
+  let failedMsgIndex = null;
+  if (desc) {
+    const idxMatch = desc.match(/failed to send message #(\d+)/i);
+    if (idxMatch) {
+      const idx = parseInt(idxMatch[1], 10);
+      if (Number.isFinite(idx) && idx > 0) {
+        failedMsgIndex = idx;
+      }
+    }
+  }
+
+  return { retryAfter, failedMsgIndex };
+}
+
+/**
+ * 构造带结构化频控字段的 Error，供 pacer 与各发送层统一识别。
+ */
+function createRateLimitError(method, rateInfo, description = '') {
+  const retryAfter = Math.max(1, Number(rateInfo?.retryAfter) || 1);
+  const failedMsgIndex = rateInfo?.failedMsgIndex ?? null;
+  const desc = String(description || `retry after ${retryAfter}`);
+  const err = new Error(`Telegram API [${method}] 频控超限: ${desc}`);
+  err.isRateLimit = true;
+  err.retryAfter = retryAfter;
+  err.failedMsgIndex = failedMsgIndex;
+  err.tgDescription = desc;
+  return err;
+}
+
+function normalizeChatPacerKey(chatId) {
+  const s = String(chatId ?? '').trim();
+  return s.startsWith('@') ? s.toLowerCase() : s;
+}
+
+/**
+ * 判断 chatId 是否为群组 / 超级群组 / 频道（负数 ID 或 @username）。
+ */
+function isGroupChatId(chatId) {
+  if (chatId === null || chatId === undefined) return false;
+  const s = normalizeChatPacerKey(chatId);
+  if (!s) return false;
+  if (s.startsWith('@')) return true;
+  const n = Number(s);
+  return Number.isFinite(n) && n < 0;
+}
+
+/** @type {Map<string, { chain: Promise<void>, sentTimestamps: number[], lastDoneAt: number, cooldownUntil: number, pending: number }>} */
+const chatPacers = new Map();
+const CHAT_PACER_MAX_ENTRIES = 5000;
+const CHAT_PACER_SWEEP_INTERVAL_MS = 60 * 1000;
+let lastPacerSweepAt = 0;
+
+function getChatPacer(chatId) {
+  const key = normalizeChatPacerKey(chatId);
+  let pacer = chatPacers.get(key);
+  if (!pacer) {
+    const now = Date.now();
+    // 清理增加 60s 最小间隔防止 >2000 活跃会话退化 O(N²)，并设硬上限 5000 防无界增长
+    if (chatPacers.size > 2000 && (now - lastPacerSweepAt >= CHAT_PACER_SWEEP_INTERVAL_MS || chatPacers.size >= CHAT_PACER_MAX_ENTRIES)) {
+      lastPacerSweepAt = now;
+      const staleBefore = now - 10 * 60 * 1000;
+      for (const [k, p] of chatPacers) {
+        if (p.pending === 0 && p.lastDoneAt < staleBefore && p.cooldownUntil <= now) {
+          chatPacers.delete(k);
+        }
+      }
+      if (chatPacers.size >= CHAT_PACER_MAX_ENTRIES) {
+        for (const [k, p] of chatPacers) {
+          if (p.pending === 0) {
+            chatPacers.delete(k);
+            if (chatPacers.size < CHAT_PACER_MAX_ENTRIES) break;
+          }
+        }
+      }
+    }
+    pacer = {
+      chain: Promise.resolve(),
+      sentTimestamps: [],
+      lastDoneAt: 0,
+      cooldownUntil: 0,
+      pending: 0
+    };
+    chatPacers.set(key, pacer);
+  }
+  return pacer;
+}
+
+/**
+ * 登记某个会话的 429 / retry_after 冷却截止时间（单调不减），
+ * 确保同 chatId 的后续排队任务（含媒体组、单文件、歌词批次）立即刹车。
+ */
+function noteChatRateLimit(chatId, retryAfterSec, { bufferMs = 2000 } = {}) {
+  if (chatId === undefined || chatId === null || String(chatId).trim() === '') return 0;
+  const rawSec = Number(retryAfterSec);
+  if (!Number.isFinite(rawSec) || rawSec <= 0) return 0;
+  const sec = Math.min(86400, rawSec);
+  const pacer = getChatPacer(chatId);
+  const safeBufferMs = Number.isFinite(Number(bufferMs)) ? Math.max(0, Math.min(60000, Number(bufferMs))) : 2000;
+  const until = Date.now() + Math.ceil(sec * 1000) + safeBufferMs;
+  if (until > pacer.cooldownUntil) {
+    pacer.cooldownUntil = until;
+  }
+  return pacer.cooldownUntil;
+}
+
+/**
+ * 按 chatId 串行化「等待 + 实际发送 + 记账」，绝不在 HTTP 完成前释放锁。
+ * 这样多专辑并发、按体积拆分的 sendGroups、外置歌词批次以及降级逐首发送，
+ * 都会在同一会话上严格遵守冷却期、最小间隔与群组 62s/18条滑动窗口。
+ */
+async function runWithChatPacer(chatId, itemCount, fn, options = {}) {
+  if (chatId === undefined || chatId === null || String(chatId).trim() === '') {
+    return await fn();
+  }
+  const cost = Math.max(1, Math.floor(Number(itemCount) || 1));
+  const pacer = getChatPacer(chatId);
+  pacer.pending++;
+
+  const execute = async () => {
+    const group = typeof options.isGroup === 'boolean' ? options.isGroup : isGroupChatId(chatId);
+    const minIntervalMs = Math.max(0, Number(options.minIntervalMs ?? 0) || 0);
+    const windowMs = Math.max(1, Number(options.windowMs ?? TG_GROUP_WINDOW_MS) || TG_GROUP_WINDOW_MS);
+    const maxPerWindow = Math.max(1, Math.floor(Number(options.maxPerWindow ?? TG_GROUP_MAX_MSGS_PER_WINDOW) || TG_GROUP_MAX_MSGS_PER_WINDOW));
+    const cooldownBufferMs = options.cooldownBufferMs;
+
+    try {
+      // 发送前循环等待：直到 429 冷却、最小间隔、群组滑动窗口配额全部满足
+      while (true) {
+        const now = Date.now();
+        const cutoff = now - windowMs;
+        while (pacer.sentTimestamps.length > 0 && pacer.sentTimestamps[0] <= cutoff) {
+          pacer.sentTimestamps.shift();
+        }
+
+        let waitUntil = 0;
+        if (pacer.cooldownUntil > now) {
+          waitUntil = Math.max(waitUntil, pacer.cooldownUntil);
+        }
+        if (minIntervalMs > 0 && pacer.lastDoneAt > 0) {
+          const intervalUntil = pacer.lastDoneAt + minIntervalMs;
+          if (intervalUntil > now) {
+            waitUntil = Math.max(waitUntil, intervalUntil);
+          }
+        }
+        if (group && pacer.sentTimestamps.length > 0 && pacer.sentTimestamps.length + cost > maxPerWindow) {
+          const needEvict = pacer.sentTimestamps.length + cost - maxPerWindow;
+          const evictIdx = Math.min(needEvict - 1, pacer.sentTimestamps.length - 1);
+          const windowReleaseAt = pacer.sentTimestamps[evictIdx] + windowMs + 15;
+          if (windowReleaseAt > now) {
+            waitUntil = Math.max(waitUntil, windowReleaseAt);
+          }
+        }
+
+        if (waitUntil <= now) break;
+        const waitMs = waitUntil - now;
+        if (waitMs >= 2000) {
+          console.log(`[TG-Pacer] chat=${chatId} 节流等待 ${(waitMs / 1000).toFixed(1)}s (窗口已用 ${pacer.sentTimestamps.length}/${maxPerWindow}, 本次 ${cost} 条)`);
+        }
+        // 分段睡眠上限 60s，杜绝任何异常大延迟触发 Node.js 32-bit setTimeout 溢出成 1ms 忙等死循环
+        await new Promise((r) => setTimeout(r, Math.min(waitMs, 60000)));
+      }
+
+      // 执行真正的发送调用（锁在整个发送期间保持持有）
+      const result = await fn();
+      const doneAt = Date.now();
+      pacer.lastDoneAt = doneAt;
+      const actualCount = Array.isArray(result)
+        ? (result.length > 0 ? result.length : cost)
+        : cost;
+      if (group) {
+        for (let i = 0; i < actualCount; i++) {
+          pacer.sentTimestamps.push(doneAt);
+        }
+      }
+      return result;
+    } catch (err) {
+      const rateInfo = err?.isRateLimit
+        ? { retryAfter: err.retryAfter, failedMsgIndex: err.failedMsgIndex ?? null }
+        : parseTelegramRateLimit(err?.tgDescription || err?.message || '');
+      if (rateInfo) {
+        const noteOpts = cooldownBufferMs !== undefined ? { bufferMs: cooldownBufferMs } : undefined;
+        noteChatRateLimit(chatId, rateInfo.retryAfter, noteOpts);
+        // 仅当 failedMsgIndex > 1（说明前 failedMsgIndex - 1 条大概率已落盘）时才计入窗口配额
+        if (rateInfo.failedMsgIndex && rateInfo.failedMsgIndex > 1) {
+          const failAt = Date.now();
+          pacer.lastDoneAt = failAt;
+          if (group) {
+            const partialSent = Math.min(cost, rateInfo.failedMsgIndex - 1);
+            for (let i = 0; i < partialSent; i++) {
+              pacer.sentTimestamps.push(failAt);
+            }
+          }
+        }
+      }
+      throw err;
+    } finally {
+      pacer.pending = Math.max(0, pacer.pending - 1);
+    }
+  };
+
+  const task = pacer.chain.then(execute);
+  // 无论本次任务成功或失败，都不阻断同一 chatId 链条上的后续任务
+  pacer.chain = task.then(() => undefined, () => undefined);
+  return task;
+}
+
+/** 仅用于单元测试重置每聊节流状态 */
+function _resetChatPacersForTest() {
+  chatPacers.clear();
+  lastPacerSweepAt = 0;
+}
+
 // ==================== Telegram API 封装 (含网络重试与限流退避) ====================
 async function tgCall(method, body = {}, maxRetries = 3, timeoutMs = 60000) {
   if (method === 'editMessageText' && body.chat_id && body.message_id) {
@@ -1734,16 +2004,15 @@ async function tgCall(method, body = {}, maxRetries = 3, timeoutMs = 60000) {
       });
       const data = await res.json();
       if (!data.ok) {
-        let retrySec = data.parameters?.retry_after;
-        if (!retrySec && data.description) {
-          const m = data.description.match(/retry after (\d+)/i);
-          if (m) retrySec = parseInt(m[1], 10);
-        }
-        if (retrySec) {
-          if (attempt >= maxRetries) {
-            throw new Error(`Telegram API [${method}] 频控超限: ${data.description || `retry after ${retrySec}`}`);
+        const rateInfo = parseTelegramRateLimit(data);
+        if (rateInfo) {
+          if (body?.chat_id !== undefined && body?.chat_id !== null) {
+            noteChatRateLimit(body.chat_id, rateInfo.retryAfter);
           }
-          const waitSec = Math.max(retrySec + 2, 3);
+          if (attempt >= maxRetries) {
+            throw createRateLimitError(method, rateInfo, data.description);
+          }
+          const waitSec = Math.max(rateInfo.retryAfter + 2, 3);
           console.warn(`[Telegram API] 调用 ${method} 触发速率限制，等待 ${waitSec} 秒后重试...`);
           await new Promise(r => setTimeout(r, waitSec * 1000));
           continue;
@@ -1762,8 +2031,10 @@ async function tgCall(method, body = {}, maxRetries = 3, timeoutMs = 60000) {
         return null;
       }
       if (err.permanent) throw err;
-      const m = err.message.match(/retry after (\d+)/i);
-      const waitMs = m ? (parseInt(m[1], 10) + 2) * 1000 : 1000 * attempt;
+      // 单次调用模式（如 tgSendMediaGroup 传 maxRetries=1）遇到频控时直接透传，避免刷屏打印 1/1 异常日志
+      if (err.isRateLimit && maxRetries === 1) throw err;
+      const rateInfo = err.isRateLimit ? err : parseTelegramRateLimit(err.message);
+      const waitMs = rateInfo ? Math.max(rateInfo.retryAfter + 2, 3) * 1000 : 1000 * attempt;
       console.warn(`[Telegram API] 调用 ${method} 异常 (第 ${attempt}/${maxRetries} 次): ${err.message}`);
       if (attempt >= maxRetries) throw err;
       await new Promise(r => setTimeout(r, waitMs));
@@ -1845,11 +2116,20 @@ function lyricsDisplayStem(remoteName, info = {}) {
 }
 
 async function tgSendFile(method, fieldName, filePath, fileName, fields = {}, maxRetries = 3) {
-  let attempt = 0;
   const absPath = path.resolve(filePath);
   const isLocalApi = TG_API_BASE.includes('127.0.0.1') || TG_API_BASE.includes('localhost');
+  const chatId = fields?.chat_id;
+  const shouldPace = isGroupChatId(chatId);
+  const maxTransientRetries = Math.max(1, maxRetries);
+  const maxRateLimitRetries = Math.max(maxTransientRetries, 5);
 
-  // 官方 Local Bot API 专线零拷贝极速直传：直接交给 tgCall 统一重试，避免内外层 maxRetries² 嵌套放大
+  const runPaced = (fn) => (
+    shouldPace
+      ? runWithChatPacer(chatId, 1, fn, { minIntervalMs: 1500 })
+      : fn()
+  );
+
+  // 官方 Local Bot API 专线零拷贝极速直传
   if (isLocalApi && fs.existsSync(absPath)) {
     const body = {
       ...fields,
@@ -1859,163 +2139,216 @@ async function tgSendFile(method, fieldName, filePath, fileName, fields = {}, ma
       body.thumbnail = `file://${path.resolve(fields.thumbnailPath)}`;
     }
     delete body.thumbnailPath;
-    // 文件上传给予 300 秒 (5分钟) 上传窗口，杜绝 60 秒硬超时
-    return await tgCall(method, body, maxRetries, 300000);
-  }
-
-  while (attempt < maxRetries) {
-    attempt++;
-    try {
-      // 备用兼容链路：标准 multipart/form-data (仅在远端 API 时使用)
-      const url = `${TG_API_BASE}/bot${BOT_TOKEN}/${method}`;
-      const form = new FormData();
-      for (const [k, v] of Object.entries(fields)) {
-        if (k === 'thumbnailPath') continue;
-        if (v !== undefined && v !== null) {
-          form.append(k, String(v));
-        }
-      }
-      const fileBlob = await fs.openAsBlob(absPath);
-      form.append(fieldName, fileBlob, fileName);
-
-      if (fields.thumbnailPath && fs.existsSync(fields.thumbnailPath)) {
-        const thumbBlob = await fs.openAsBlob(fields.thumbnailPath);
-        form.append('thumbnail', thumbBlob, 'thumb.jpg');
-      }
-
-      const res = await fetch(url, {
-        method: 'POST',
-        body: form,
-        signal: AbortSignal.timeout(300000)
-      });
-      const data = await res.json();
-      if (!data.ok) {
-        let retrySec = data.parameters?.retry_after;
-        if (!retrySec && data.description) {
-          const m = data.description.match(/retry after (\d+)/i);
-          if (m) retrySec = parseInt(m[1], 10);
-        }
-        if (retrySec) {
-          if (attempt >= maxRetries) {
-            throw new Error(`Telegram API [${method}] 频控超限: ${data.description || `retry after ${retrySec}`}`);
-          }
-          const waitSec = Math.max(retrySec + 2, 3);
-          console.warn(`[Telegram API] 上传触发速率限制，等待 ${waitSec} 秒后重试...`);
-          await new Promise(r => setTimeout(r, waitSec * 1000));
+    // 私聊无需群组滑动窗口节流，直接交给 tgCall 统一重试；文件上传给予 300 秒窗口
+    if (!shouldPace) {
+      return await tgCall(method, body, maxTransientRetries, 300000);
+    }
+    // 群组单文件/降级逐首发送：每次尝试走 runWithChatPacer，与 sendMediaGroup 共享窗口与 429 冷却
+    let attempt = 0;
+    let rateLimitAttempt = 0;
+    while (true) {
+      try {
+        return await runPaced(() => tgCall(method, body, 1, 300000));
+      } catch (err) {
+        if (err.permanent) throw err;
+        const rateInfo = err.isRateLimit
+          ? { retryAfter: err.retryAfter, failedMsgIndex: err.failedMsgIndex ?? null }
+          : parseTelegramRateLimit(err.tgDescription || err.message || '');
+        if (rateInfo) {
+          rateLimitAttempt++;
+          noteChatRateLimit(chatId, rateInfo.retryAfter);
+          if (rateLimitAttempt > maxRateLimitRetries) throw err;
+          const waitSec = Math.max(rateInfo.retryAfter + 2, 3);
+          console.warn(`[Telegram API] 群组 ${method} (${fileName}) 触发速率限制 (第 ${rateLimitAttempt}/${maxRateLimitRetries} 次)，等待 ${waitSec} 秒后重试...`);
+          await new Promise((r) => setTimeout(r, waitSec * 1000));
           continue;
         }
-        throw new Error(`Telegram API [${method}] 错误: ${data.description || '未知错误'}`);
+        attempt++;
+        console.warn(`[TG-Bot] 上传 ${fileName} 失败 (第 ${attempt}/${maxTransientRetries} 次): ${err.message}`);
+        if (attempt >= maxTransientRetries) throw err;
+        await new Promise((r) => setTimeout(r, 2000 * attempt));
       }
-      return data.result;
-    } catch (err) {
-      const m = err.message.match(/retry after (\d+)/i);
-      const waitMs = m ? (parseInt(m[1], 10) + 2) * 1000 : 2000 * attempt;
-      console.warn(`[TG-Bot] 上传 ${fileName} 失败 (第 ${attempt}/${maxRetries} 次): ${err.message}`);
-      if (attempt >= maxRetries) throw err;
-      await new Promise(r => setTimeout(r, waitMs));
     }
   }
-  throw new Error(`Telegram API [${method}] 上传重试耗尽`);
+
+  // 备用兼容链路：标准 multipart/form-data (仅在远端 API 时使用)
+  let attempt = 0;
+  let rateLimitAttempt = 0;
+  while (true) {
+    try {
+      return await runPaced(async () => {
+        const url = `${TG_API_BASE}/bot${BOT_TOKEN}/${method}`;
+        const form = new FormData();
+        for (const [k, v] of Object.entries(fields)) {
+          if (k === 'thumbnailPath') continue;
+          if (v !== undefined && v !== null) {
+            form.append(k, String(v));
+          }
+        }
+        const fileBlob = await fs.openAsBlob(absPath);
+        form.append(fieldName, fileBlob, fileName);
+
+        if (fields.thumbnailPath && fs.existsSync(fields.thumbnailPath)) {
+          const thumbBlob = await fs.openAsBlob(fields.thumbnailPath);
+          form.append('thumbnail', thumbBlob, 'thumb.jpg');
+        }
+
+        const res = await fetch(url, {
+          method: 'POST',
+          body: form,
+          signal: AbortSignal.timeout(300000)
+        });
+        const data = await res.json();
+        if (!data.ok) {
+          const rateInfo = parseTelegramRateLimit(data);
+          if (rateInfo) {
+            if (chatId !== undefined && chatId !== null) {
+              noteChatRateLimit(chatId, rateInfo.retryAfter);
+            }
+            throw createRateLimitError(method, rateInfo, data.description);
+          }
+          const permErr = new Error(`Telegram API [${method}] 错误: ${data.description || '未知错误'}`);
+          permErr.permanent = true;
+          permErr.tgDescription = String(data.description || '');
+          throw permErr;
+        }
+        return data.result;
+      });
+    } catch (err) {
+      if (err.permanent) throw err;
+      const rateInfo = err.isRateLimit
+        ? { retryAfter: err.retryAfter, failedMsgIndex: err.failedMsgIndex ?? null }
+        : parseTelegramRateLimit(err.tgDescription || err.message || '');
+      if (rateInfo) {
+        rateLimitAttempt++;
+        if (chatId !== undefined && chatId !== null) {
+          noteChatRateLimit(chatId, rateInfo.retryAfter);
+        }
+        if (rateLimitAttempt > maxRateLimitRetries) throw err;
+        const waitSec = Math.max(rateInfo.retryAfter + 2, 3);
+        console.warn(`[Telegram API] 上传 ${fileName} 触发速率限制 (第 ${rateLimitAttempt}/${maxRateLimitRetries} 次)，等待 ${waitSec} 秒后重试...`);
+        await new Promise((r) => setTimeout(r, waitSec * 1000));
+        continue;
+      }
+      attempt++;
+      console.warn(`[TG-Bot] 上传 ${fileName} 失败 (第 ${attempt}/${maxTransientRetries} 次): ${err.message}`);
+      if (attempt >= maxTransientRetries) throw err;
+      await new Promise((r) => setTimeout(r, 2000 * attempt));
+    }
+  }
 }
 
 /**
- * sendMediaGroup 发送节流：两次媒体组之间至少间隔 N 秒。
- *
- * 为什么需要：批量转存时多个下载任务并发完成，媒体组会在极短时间内密集推送，
- * 必然触发 Telegram 429 限流。而限流重试存在「实际已发送但返回 429」的边界情况，
- * 重试就会让用户在频道里看到重复的两组卡片。
- * 从源头拉开间隔，比事后重试更可靠。代价是整体慢几十秒，属可接受开销。
+ * 统一发送媒体组：
+ * - 每次实际网络发送都经由 runWithChatPacer 按 chatId 串行化（含 429 冷却 + 群组滑动窗口 + 最小间隔）；
+ * - 频控重试（最多 5 次）与瞬态网络错误重试（默认 2 次）彻底分离；
+ * - 遇到 400 内嵌频控且 failedMsgIndex > 1 时，不盲目整组重发以防产生重复残缺卡片；
+ * - 遇到非频控的永久性 400/403 错误立即终止，不白费重试。
  */
-const TG_MEDIA_GROUP_INTERVAL_MS = Math.max(0, parseInt(process.env.TG_MEDIA_GROUP_INTERVAL_MS || '4000', 10));
-let lastMediaGroupAt = 0;
-let mediaGroupChain = Promise.resolve();
-
-async function throttleMediaGroup() {
-  if (TG_MEDIA_GROUP_INTERVAL_MS <= 0) return;
-  // 串行化：并发调用时排队，保证任意两次发送之间有固定间隔
-  const run = async () => {
-    const wait = lastMediaGroupAt + TG_MEDIA_GROUP_INTERVAL_MS - Date.now();
-    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
-    lastMediaGroupAt = Date.now();
-  };
-  mediaGroupChain = mediaGroupChain.then(run, run);
-  return mediaGroupChain;
-}
-
 async function tgSendMediaGroup(chatId, mediaArray, filesMap = {}, maxRetries = 2) {
-  let attempt = 0;
   const isLocalApi = TG_API_BASE.includes('127.0.0.1') || TG_API_BASE.includes('localhost');
+  const itemCount = Array.isArray(mediaArray) && mediaArray.length > 0 ? mediaArray.length : 1;
+  const hasFileUploads = !isLocalApi && filesMap && Object.keys(filesMap).length > 0;
+  const maxTransientRetries = Math.max(1, maxRetries);
+  const maxRateLimitRetries = 5;
+  let transientAttempt = 0;
+  let rateLimitAttempt = 0;
 
-  // 发送前先排队节流，避免多个并发任务同一时刻扎堆推送
-  await throttleMediaGroup();
+  const sendOnce = async () => {
+    // 官方 Local Bot API 零拷贝模式，或远端 API 纯 file_id 秒传模式：直接走 JSON tgCall(..., 1)
+    if (!hasFileUploads) {
+      return await tgCall('sendMediaGroup', {
+        chat_id: chatId,
+        media: mediaArray
+      }, 1, 300000);
+    }
 
-  while (attempt < maxRetries) {
-    attempt++;
+    // 备用兼容链路：标准 multipart/form-data
+    const url = `${TG_API_BASE}/bot${BOT_TOKEN}/sendMediaGroup`;
+    const form = new FormData();
+    form.append('chat_id', chatId);
+    form.append('media', JSON.stringify(mediaArray));
+
+    for (const [key, item] of Object.entries(filesMap)) {
+      if (item.filePath && fs.existsSync(item.filePath)) {
+        const fileBlob = await fs.openAsBlob(item.filePath);
+        form.append(key, fileBlob, item.fileName || 'file');
+      }
+    }
+
+    const res = await fetch(url, {
+      method: 'POST',
+      body: form,
+      signal: AbortSignal.timeout(300000)
+    });
+    const data = await res.json();
+    if (!data.ok) {
+      const rateInfo = parseTelegramRateLimit(data);
+      if (rateInfo) {
+        noteChatRateLimit(chatId, rateInfo.retryAfter);
+        throw createRateLimitError('sendMediaGroup', rateInfo, data.description);
+      }
+      const permErr = new Error(`Telegram API [sendMediaGroup] 错误: ${data.description || '未知错误'}`);
+      permErr.permanent = true;
+      permErr.tgDescription = String(data.description || '');
+      throw permErr;
+    }
+    return data.result;
+  };
+
+  while (true) {
     try {
-      // 官方 Local Bot API 专线零拷贝模式：单次调用 tgCall(..., 1)，由本循环统一退避并重过 throttleMediaGroup()
-      if (isLocalApi) {
-        return await tgCall('sendMediaGroup', {
-          chat_id: chatId,
-          media: mediaArray
-        }, 1, 300000);
-      }
-
-      // 备用兼容链路：标准 multipart/form-data
-      const url = `${TG_API_BASE}/bot${BOT_TOKEN}/sendMediaGroup`;
-      const form = new FormData();
-      form.append('chat_id', chatId);
-      form.append('media', JSON.stringify(mediaArray));
-
-      for (const [key, item] of Object.entries(filesMap)) {
-        if (item.filePath && fs.existsSync(item.filePath)) {
-          const fileBlob = await fs.openAsBlob(item.filePath);
-          form.append(key, fileBlob, item.fileName || 'file');
-        }
-      }
-
-      const res = await fetch(url, {
-        method: 'POST',
-        body: form,
-        signal: AbortSignal.timeout(300000)
+      return await runWithChatPacer(chatId, itemCount, sendOnce, {
+        minIntervalMs: TG_MEDIA_GROUP_INTERVAL_MS
       });
-      const data = await res.json();
-      if (!data.ok) {
-        let retrySec = data.parameters?.retry_after;
-        if (!retrySec && data.description) {
-          const m = data.description.match(/retry after (\d+)/i);
-          if (m) retrySec = parseInt(m[1], 10);
-        }
-        if (retrySec) {
-          if (attempt >= maxRetries) {
-            throw new Error(`Telegram API [sendMediaGroup] 频控: ${data.description || `retry after ${retrySec}`}`);
-          }
-          const waitSec = Math.max(retrySec + 2, 8);
-          console.warn(`[Telegram API] sendMediaGroup 触发速率限制，等待 ${waitSec} 秒后重试...`);
-          await new Promise(r => setTimeout(r, waitSec * 1000));
-          // 重试前再过一次节流队列，避免与其他并发任务叠加再次撞限流
-          await throttleMediaGroup();
-          continue;
-        }
-        throw new Error(`Telegram API [sendMediaGroup] 错误: ${data.description || '未知错误'}`);
-      }
-      return data.result;
     } catch (err) {
-      const m = err.message.match(/retry after (\d+)/i);
-      const waitMs = m ? Math.max(parseInt(m[1], 10) + 2, 8) * 1000 : 3000 * attempt;
-      console.warn(`[Telegram API] sendMediaGroup 异常 (第 ${attempt}/${maxRetries} 次): ${err.message}`);
-      if (attempt >= maxRetries) throw err;
-      await new Promise(r => setTimeout(r, waitMs));
-      await throttleMediaGroup();
+      if (err.permanent) {
+        console.warn(`[Telegram API] sendMediaGroup 永久性错误，停止重试: ${err.message}`);
+        throw err;
+      }
+
+      const rateInfo = err.isRateLimit
+        ? { retryAfter: err.retryAfter, failedMsgIndex: err.failedMsgIndex ?? null }
+        : parseTelegramRateLimit(err.tgDescription || err.message || '');
+
+      if (rateInfo) {
+        const retrySec = rateInfo.retryAfter;
+        noteChatRateLimit(chatId, retrySec);
+
+        // 第 #2 条及以后才报频控：前 failedMsgIndex - 1 条大概率已成功发出，
+        // 禁止盲目整组重发，避免频道出现重复的残缺或整组卡片。
+        if (rateInfo.failedMsgIndex && rateInfo.failedMsgIndex > 1) {
+          console.warn(`[Telegram API] sendMediaGroup 在第 #${rateInfo.failedMsgIndex}/${itemCount} 条触发频控 (retry_after=${retrySec}s)，前 ${rateInfo.failedMsgIndex - 1} 条可能已发出，放弃整组重发以防重复卡片`);
+          if (!err.isRateLimit) {
+            throw createRateLimitError('sendMediaGroup', rateInfo, err.message);
+          }
+          throw err;
+        }
+
+        rateLimitAttempt++;
+        const waitSec = Math.max(retrySec + 2, 3);
+        if (rateLimitAttempt > maxRateLimitRetries) {
+          console.warn(`[Telegram API] sendMediaGroup 频控重试耗尽 (${maxRateLimitRetries}/${maxRateLimitRetries} 次): ${err.message}`);
+          throw err;
+        }
+        console.warn(`[Telegram API] sendMediaGroup 触发速率限制 (第 ${rateLimitAttempt}/${maxRateLimitRetries} 次，0 条已发)，等待 ${waitSec} 秒后重试...`);
+        await new Promise((r) => setTimeout(r, waitSec * 1000));
+        continue;
+      }
+
+      transientAttempt++;
+      console.warn(`[Telegram API] sendMediaGroup 异常 (第 ${transientAttempt}/${maxTransientRetries} 次): ${err.message}`);
+      if (transientAttempt >= maxTransientRetries) throw err;
+      await new Promise((r) => setTimeout(r, 3000 * transientAttempt));
     }
   }
-  throw new Error('Telegram API [sendMediaGroup] 重试耗尽');
 }
 
 /**
  * 将一批文档（如批量歌词文件）按 ≤10 个一组通过 sendMediaGroup (type: 'document') 高速归档至群组。
  * - 单组 2~10 个文件：走 tgSendMediaGroup，API 调用次数减少 90%，彻底规避群组 20条/分钟 限流；
  * - 单组仅 1 个文件（或余数 1 个）：自动走 tgSendFile('sendDocument')（规避 sendMediaGroup 至少 2 项的限制）；
- * - 若某组 sendMediaGroup 意外失败，自动降级为带 400ms 间隔的逐个 tgSendFile，保证 100% 送达。
+ * - 若某组 sendMediaGroup 意外失败，自动降级为带 1500ms 间隔（且经由统一群组节流器保护）的逐个 tgSendFile，保证 100% 送达。
  * @param {Array<{ filePath: string, fileName: string, caption: string }>} items
  * @returns {Promise<number[]>} 归档成功的群消息 message_id 数组
  */
@@ -2057,16 +2390,24 @@ async function sendDocumentBatchToGroup(items) {
     });
 
     let groupRes = null;
+    let partialFailedIdx = null;
     try {
       groupRes = await tgSendMediaGroup(AUTHORIZED_GROUP_ID, mediaArray, filesMap);
     } catch (groupErr) {
-      console.warn(`[TG-Bot] 文档 sendMediaGroup 失败，降级为逐个发送: ${groupErr.message}`);
+      if (groupErr?.isRateLimit && groupErr.failedMsgIndex && groupErr.failedMsgIndex > 1) {
+        partialFailedIdx = groupErr.failedMsgIndex;
+        console.warn(`[TG-Bot] 文档 sendMediaGroup 在第 #${partialFailedIdx} 条触发频控（前 ${partialFailedIdx - 1} 条可能已入群），仅补发剩余条目防重复: ${groupErr.message}`);
+      } else {
+        console.warn(`[TG-Bot] 文档 sendMediaGroup 失败，降级为逐个发送: ${groupErr.message}`);
+      }
     }
 
     if (Array.isArray(groupRes) && groupRes.length > 0) {
       msgIds.push(...groupRes.map((m) => m.message_id).filter(Boolean));
     } else {
-      for (const it of chunk) {
+      const startIdx = partialFailedIdx ? Math.min(partialFailedIdx - 1, chunk.length) : 0;
+      for (let i = startIdx; i < chunk.length; i++) {
+        const it = chunk[i];
         try {
           const res = await tgSendFile('sendDocument', 'document', it.filePath, it.fileName, {
             chat_id: AUTHORIZED_GROUP_ID,
@@ -2074,7 +2415,7 @@ async function sendDocumentBatchToGroup(items) {
             parse_mode: 'HTML'
           });
           if (res?.message_id) msgIds.push(res.message_id);
-          await new Promise((r) => setTimeout(r, 400));
+          await new Promise((r) => setTimeout(r, 1500));
         } catch (err) {
           console.warn(`[TG-Bot] 降级单文档归档失败 (${it.fileName}): ${err.message}`);
         }
@@ -5856,20 +6197,32 @@ async function handleAlbumDownload(chatId, messageId, albumData, quality, needLr
               caption: idx === 0 ? safeCaption(`💿 <b>${escapeHtml(cached.albumName)} (${i + 1}-${i + chunk.length})</b>\n${artistTag} ${albumTag}`) : undefined,
               parse_mode: 'HTML'
             }));
-            // 秒传复用路径同样要节流，否则密集推送仍会触发 429 并导致重复卡片
-            await throttleMediaGroup();
-            await tgCall('sendMediaGroup', {
-              chat_id: chatId,
-              media: mediaGroup
-            });
+            // 秒传复用路径统一走 tgSendMediaGroup，复用每聊节流与 429 冷却重试机制
+            await tgSendMediaGroup(chatId, mediaGroup);
           }
         }
         albumCopySuccess = true;
       }
     } catch (albumCacheErr) {
-      console.warn(`[Cache] 全辑归档消息 (${cached.groupMsgId || cached.groupMsgIds?.[0]}) 已失效或在群聊中被删除 (${albumCacheErr.message})，自动清除该缓存并重新从 Apple Music 下载！`);
-      db.delete(cacheKey);
-      albumCopySuccess = false;
+      // 频控（429 / retry after）或瞬态网络错误绝不能误删完好缓存，否则会触发整张专辑重下并重复归档
+      const isPermanentMissing = !albumCacheErr?.isRateLimit &&
+        /message to copy not found|message_id_invalid|wrong file identifier|file_id|已失效|无法复制|CHAT_FORWARDS_RESTRICTED/i.test(String(albumCacheErr?.message || ''));
+      if (isPermanentMissing) {
+        console.warn(`[Cache] 全辑归档消息 (${cached.groupMsgId || cached.groupMsgIds?.[0]}) 已失效或在群聊中被删除 (${albumCacheErr.message})，自动清除该缓存并重新从 Apple Music 下载！`);
+        db.delete(cacheKey);
+        albumCopySuccess = false;
+      } else {
+        console.warn(`[Cache] 全辑秒传遇到临时异常/频控 (${albumCacheErr.message})，保留完好缓存不删库`);
+        await tgCall('editMessageText', {
+          chat_id: chatId,
+          message_id: messageId,
+          text: isEn
+            ? `⚠️ <b>Telegram is temporarily rate-limiting delivery.</b>\nYour cached ${typeLabel.toLowerCase()} is safe — please try again in a moment.`
+            : `⚠️ <b>Telegram 推送暂时触发频控或网络波动</b>\n缓存档案完好无损，请稍等片刻后重新点击发送。`,
+          parse_mode: 'HTML'
+        }).catch(() => {});
+        return;
+      }
     }
 
     if (albumCopySuccess) {
@@ -6612,7 +6965,6 @@ ${artistTag} ${albumTag} #${typeLabel}ZIP`)
         const allGroupMsgIds = [];
         let hasSendFailure = false;
         let trackOffset = 0;
-        let lastChannelSendTime = 0;
 
         // 预先规划各分组曲目元信息
         const chunkTrackGroups = [];
@@ -6729,16 +7081,6 @@ ${artistTag} ${albumTag} #${typeLabel}ZIP`)
             continue;
           }
 
-          if (lastChannelSendTime > 0) {
-            const elapsedSinceLastSend = Date.now() - lastChannelSendTime;
-            const minIntervalMs = Math.min(Math.max(chunkDownloadedFiles.length * 1300, 5000), 10000);
-            if (elapsedSinceLastSend < minIntervalMs) {
-              const waitMs = minIntervalMs - elapsedSinceLastSend;
-              console.log(`[TG-Bot] 距离上一组发送仅 ${(elapsedSinceLastSend / 1000).toFixed(1)}s，自适应等待 ${(waitMs / 1000).toFixed(1)}s 规避频道限流...`);
-              await new Promise(r => setTimeout(r, waitMs));
-            }
-          }
-
           const buildChunkCaption = (startNum, endNum) => safeCaption(
 `💿 <b>${escapeHtml(albumData.name)} (${startNum}-${endNum}/${totalTracks})</b>
 👤 ${isEn ? 'Artist' : '艺人'}：${escapeHtml(albumData.artistName)}
@@ -6809,20 +7151,28 @@ ${artistTag} ${albumTag} #${typeLabel}`);
               });
 
               let groupRes = null;
+              let partialFailedIdx = null;
               try {
                 groupRes = await tgSendMediaGroup(AUTHORIZED_GROUP_ID, mediaArray, filesMap);
               } catch (groupErr) {
-                console.warn(`[TG-Bot] sendMediaGroup 失败，降级为逐首单曲上传: ${groupErr.message}`);
+                if (groupErr?.isRateLimit && groupErr.failedMsgIndex && groupErr.failedMsgIndex > 1) {
+                  partialFailedIdx = groupErr.failedMsgIndex;
+                  hasSendFailure = true; // 缺失前段 message_id，禁止写入永久缓存防止残缺固化
+                  console.warn(`[TG-Bot] sendMediaGroup 在第 #${partialFailedIdx} 条触发频控（前 ${partialFailedIdx - 1} 条可能已入群），仅补发剩余曲目且不写永久缓存: ${groupErr.message}`);
+                } else {
+                  console.warn(`[TG-Bot] sendMediaGroup 失败，降级为逐首单曲上传: ${groupErr.message}`);
+                }
               }
 
               if (Array.isArray(groupRes) && groupRes.length > 0) {
                 allGroupMsgIds.push(...groupRes.map(m => m.message_id));
                 if (groupRes.length < subFiles.length) hasSendFailure = true;
               } else {
-                console.log(`[TG-Bot] 正在逐首发送合辑曲目至频道 (${subFiles.length} 首)...`);
-                for (let trackIdx = 0; trackIdx < subFiles.length; trackIdx++) {
+                const startTrackIdx = partialFailedIdx ? Math.min(partialFailedIdx - 1, subFiles.length) : 0;
+                console.log(`[TG-Bot] 正在逐首发送合辑曲目至频道 (${subFiles.length - startTrackIdx}/${subFiles.length} 首)...`);
+                for (let trackIdx = startTrackIdx; trackIdx < subFiles.length; trackIdx++) {
                   const f = subFiles[trackIdx];
-                  const singleCaption = trackIdx === 0 ? subCaption : '';
+                  const singleCaption = trackIdx === startTrackIdx ? subCaption : '';
                   const audioFields = {
                     chat_id: AUTHORIZED_GROUP_ID,
                     ...(singleCaption ? { caption: singleCaption, parse_mode: 'HTML' } : {}),
@@ -6898,8 +7248,6 @@ ${artistTag} ${albumTag} #${typeLabel}`);
               }
             }
           }
-
-          lastChannelSendTime = Date.now();
         }
 
         if (allDownloadedFiles.length === 0) {
@@ -9902,6 +10250,16 @@ async function startBot() {
     const me = await tgCall('getMe');
     console.log(`[TG-Bot] ✔ 机器人鉴权成功: @${me.username} (${me.first_name})`);
 
+    // Bot API 10.5：自动关闭「允许被拉入群聊」（唯一归档群已在内，彻底从平台层禁止外人拉新群）
+    if (me.can_join_groups !== false) {
+      try {
+        await tgCall('setMySettings', { can_join_groups: false }, 1, 10000);
+        console.log('[TG-Bot] ✔ 已通过 Bot API 10.5 setMySettings 锁定 can_join_groups=false');
+      } catch (setErr) {
+        console.warn('[TG-Bot] setMySettings(can_join_groups=false) 调用跳过:', setErr.message);
+      }
+    }
+
     // 版本变化时向所有历史用户推送更新说明（延迟 15s，避开启动高峰）
     setTimeout(() => { pushChangelogToUsers().catch(() => {}); }, 15000).unref?.();
 
@@ -10026,4 +10384,10 @@ export {
   hasPendingReservation,
   settleQuotaReservation,
   quotaManager,
+  parseTelegramRateLimit,
+  createRateLimitError,
+  runWithChatPacer,
+  noteChatRateLimit,
+  isGroupChatId,
+  _resetChatPacersForTest,
 };

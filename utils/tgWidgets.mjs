@@ -47,7 +47,8 @@ var qs=['Lossless','Hi-Res','Atmos','AAC'];
 var qn={'Lossless':'Lossless','Hi-Res':'Hi-Res','Atmos':'Atmos','AAC':'AAC'};
 var h='<div class="hd"><span class="bdg">'+(isAlb?(en?'ALBUM':'专辑'):(en?'TRACK':'单曲'))+(d.sub?' · '+esc(d.sub):'')+'</span>';
 h+='<div class="tt">'+esc(d.t||'Apple Music')+'</div>';
-if(d.a)h+='<div class="ar">'+esc(d.a)+'</div></div>';
+if(d.a)h+='<div class="ar">'+esc(d.a)+'</div>';
+h+='</div>';
 if(st==='busy'||st==='done'||st==='err'){
   h+='<div class="prog"><div class="msg">'+esc(d.msg||(en?'Processing...':'处理中...'))+'</div>';
   if(st==='busy'||st==='done'){var pct=Math.max(0,Math.min(100,Number(d.p||0)));h+='<div class="bar"><div class="fill" style="width:'+pct+'%"></div></div>';}
@@ -55,31 +56,31 @@ if(st==='busy'||st==='done'||st==='err'){
 }
 if(st!=='busy'){
   h+='<div class="sec"><div class="lbl">'+(en?'Quality':'音质')+'</div><div class="row">';
-  for(var i=0;i<qs.length;i++){var q=qs[i];h+='<button class="btn'+(d.q===q?' on':'')+'" data-c="q:'+q+'"'+(busy?' disabled':'')+'>'+qn[q]+'</button>';}
+  for(var i=0;i<qs.length;i++){var q=qs[i];h+='<button type="button" class="btn'+(d.q===q?' on':'')+'" data-c="q:'+q+'"'+(busy?' disabled':'')+'>'+qn[q]+'</button>';}
   h+='</div></div>';
   h+='<div class="sec"><div class="lbl">'+(en?'Lyrics & Options':'歌词与选项')+'</div><div class="row">';
   var em=d.e||'lrc';
   var elbl=em==='lrc'?(en?'Embed: LRC':'内嵌: LRC'):(em==='ttml'?(en?'Embed: TTML':'内嵌: TTML'):(en?'Embed: Off':'内嵌: 关'));
-  h+='<button class="btn'+(em!=='off'?' on':'')+'" data-c="e:next"'+(busy?' disabled':'')+'>'+elbl+'</button>';
-  h+='<button class="btn'+(d.sl?' on':'')+'" data-c="sl"'+(busy?' disabled':'')+'>.lrc</button>';
-  h+='<button class="btn'+(d.st_l?' on':'')+'" data-c="st_l"'+(busy?' disabled':'')+'>.ttml</button>';
-  h+='<button class="btn'+(d.tr?' on':'')+'" data-c="tr"'+(busy?' disabled':'')+'>'+(en?'CN Trans':'中文翻译')+'</button>';
-  if(d.hasR){var rbl=d.rb==='roman'?(en?'Ruby: Romaji':'注音: 罗马音'):(d.rb==='kana'?(en?'Ruby: Kana':'注音: 平假名'):(en?'Ruby: Off':'注音: 关'));h+='<button class="btn'+(d.rb&&d.rb!=='0'?' on':'')+'" data-c="rb"'+(busy?' disabled':'')+'>'+rbl+'</button>';}
+  h+='<button type="button" class="btn'+(em!=='off'?' on':'')+'" data-c="e:next"'+(busy?' disabled':'')+'>'+elbl+'</button>';
+  h+='<button type="button" class="btn'+(d.sl?' on':'')+'" data-c="sl"'+(busy?' disabled':'')+'>.lrc</button>';
+  h+='<button type="button" class="btn'+(d.st_l?' on':'')+'" data-c="st_l"'+(busy?' disabled':'')+'>.ttml</button>';
+  h+='<button type="button" class="btn'+(d.tr?' on':'')+'" data-c="tr"'+(busy?' disabled':'')+'>'+(en?'CN Trans':'中文翻译')+'</button>';
+  if(d.hasR){var rbl=d.rb==='roman'?(en?'Ruby: Romaji':'注音: 罗马音'):(d.rb==='kana'?(en?'Ruby: Kana':'注音: 平假名'):(en?'Ruby: Off':'注音: 关'));h+='<button type="button" class="btn'+(d.rb&&d.rb!=='0'?' on':'')+'" data-c="rb"'+(busy?' disabled':'')+'>'+rbl+'</button>';}
   h+='</div></div>';
   if(isAlb){
     h+='<div class="sec"><div class="lbl">'+(en?'Delivery':'交付方式')+'</div><div class="row">';
-    h+='<button class="btn'+(d.dm!=='individual'?' on':'')+'" data-c="dm:zip"'+(busy?' disabled':'')+'>'+(en?'ZIP Archive':'打包 ZIP')+'</button>';
-    h+='<button class="btn'+(d.dm==='individual'?' on':'')+'" data-c="dm:individual"'+(busy?' disabled':'')+'>'+(en?'Single Tracks':'逐首发送')+'</button>';
+    h+='<button type="button" class="btn'+(d.dm!=='individual'?' on':'')+'" data-c="dm:zip"'+(busy?' disabled':'')+'>'+(en?'ZIP Archive':'打包 ZIP')+'</button>';
+    h+='<button type="button" class="btn'+(d.dm==='individual'?' on':'')+'" data-c="dm:individual"'+(busy?' disabled':'')+'>'+(en?'Single Tracks':'逐首发送')+'</button>';
     h+='</div></div>';
   }
-  h+='<div class="act"><button class="go" data-c="go"'+(busy?' disabled':'')+'>'+(en?'Start Download':'立即下载 / 转存')+'</button>';
-  if(isAlb)h+='<button class="sub-btn" data-c="tracks"'+(busy?' disabled':'')+'>'+(en?'Pick Tracks':'选歌')+'</button>';
+  h+='<div class="act"><button type="button" class="go" data-c="go"'+(busy?' disabled':'')+'>'+(en?'Start Download':'立即下载 / 转存')+'</button>';
+  if(isAlb)h+='<button type="button" class="sub-btn" data-c="tracks"'+(busy?' disabled':'')+'>'+(en?'Pick Tracks':'选歌')+'</button>';
   h+='</div>';
 }
-h+='<div class="ft"><button class="lnk" data-c="classic"'+(busy?' disabled':'')+'>'+(en?'Classic Buttons':'切换经典按钮')+'</button></div>';
+h+='<div class="ft"><button type="button" class="lnk" data-c="classic"'+(busy?' disabled':'')+'>'+(en?'Classic Buttons':'切换经典按钮')+'</button></div>';
 app.innerHTML=h;
 var bs=app.querySelectorAll('[data-c]');
-for(var j=0;j<bs.length;j++){bs[j].onclick=function(){send(this.getAttribute('data-c'))};}
+for(var j=0;j<bs.length;j++){bs[j].addEventListener('click',function(ev){var el=ev.currentTarget;send(el.dataset?el.dataset.c:el.getAttribute('data-c'))});}
 }
 if(typeof TelegramWidget!=='undefined'&&TelegramWidget.onEvent){
   TelegramWidget.onEvent('chatDataChanged',render);

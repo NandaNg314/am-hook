@@ -19,6 +19,8 @@ use tokio::time::Instant;
 use crate::state::Config;
 
 const RATE_WINDOW: Duration = Duration::from_secs(1);
+/// 排队等待超过这个时长才在请求日志里记一笔 `QUEUED ...`
+pub const QUEUED_MIN: Duration = Duration::from_millis(10);
 /// 已发出但没有正常结束（超时、读响应出错、客户端断开使请求被取消）的请求，wrapper-lite 上可能仍在处理：
 /// 并发名额再保留这么久才归还，免得 wrapper-lite 实际的并发超过 `--wrapper-concurrency`
 const ABANDONED_HOLD: Duration = Duration::from_secs(30);
@@ -333,6 +335,12 @@ mod tests {
             wrapper_rate: rate,
             wrapper_concurrency: concurrency,
             wrapper_auth: auth.map(str::to_owned),
+            client_rate: 0,
+            client_concurrency: 0,
+            amp_client_rate: 0,
+            amp_client_concurrency: 0,
+            client_ip_header: None,
+            exempt_loopback: true,
         }
     }
 

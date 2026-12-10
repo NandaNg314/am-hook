@@ -901,6 +901,11 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
         label: isEn ? 'Download Lyrics Only' : '下载独立歌词文件',
         hint: isEn ? 'Save .lrc or .ttml lyrics file' : '根据所选格式保存 .lrc 或 .ttml 歌词',
         onSelect: async () => {
+          const hasLyrics = meta.hasLyrics ?? meta.resource?.attributes?.hasLyrics;
+          if (hasLyrics === false) {
+            toast(isEn ? 'No lyrics available (instrumental)' : '暂无歌词或此曲为纯音乐');
+            return;
+          }
           toast(isEn ? 'Fetching lyrics...' : '正在获取歌词...');
           const o = getLyricsOptions();
           const translateOn = o.translateOn;
@@ -908,6 +913,9 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
             const data = await fetchLyricsDataShared(adamId, translateOn && !meta.isChinese, toSimplified, {
               ruby: Boolean(o.rubyOn),
               rubyMode: o.rubyMode || 'roman',
+              signal,
+              hasLyrics,
+              throwOnError: true,
             });
             if (!data || !data.hasLyrics) { toast(isEn ? 'No lyrics available (instrumental)' : '暂无歌词或此曲为纯音乐'); return; }
             // 优先按外置格式数组下载；未选外置则按当前内嵌格式下载一个
@@ -918,6 +926,7 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
             }
             toast(isEn ? 'Lyrics download started' : '已开始下载歌词');
           } catch (err) {
+            if (signal.aborted || err?.name === 'AbortError') return;
             const msg = (err && err.message) || String(err);
             toast(isEn ? `⚠️ Failed to fetch lyrics: ${msg}` : `⚠️ 获取歌词失败：${msg}`);
           }

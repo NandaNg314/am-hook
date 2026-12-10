@@ -772,20 +772,61 @@ export function ttmlToBilingualLrc(ttmlContent, targetLang = 'zh-Hans-CN') {
 
 /* ==================== 元数据 ==================== */
 
+/** 歌词获取失败（不含没有歌词的 404）时的总尝试次数 */
+const LYRICS_ATTEMPTS = 3;
+
+/** 等待 ms 毫秒；取消时立即以 AbortError 结束 */
+function wait(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason || new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason || new DOMException('Aborted', 'AbortError'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 /**
- * 拉取并解析歌词。
+ * 拉取并解析歌词；amp-api 明确标出 hasLyrics: false 时跳过请求，
+ * 非 404 失败时间隔 1 秒、2 秒重试（共 3 次），取消时立即抛出。
  * @param {string} trackId
  * @param {boolean} translate 是否附加官方中文翻译
  * @param {(s: string) => string} simplify 简繁转换
- * @param {{ ruby?: boolean, rubyMode?: 'roman'|'kana' }} [opts] 注音：日文罗马音或平假名
+ * @param {{ ruby?: boolean, rubyMode?: 'roman'|'kana', signal?: AbortSignal, hasLyrics?: boolean }} [opts]
  */
 export async function fetchLyricsData(trackId, translate = false, simplify = (s) => s, opts = {}) {
+  const { ruby = false, rubyMode = 'roman', signal, hasLyrics, throwOnError = false } = opts;
+  // amp-api 明确标出没有歌词（hasLyrics: false）的歌曲不去 /lyrics 取；没有这个字段时照常获取
+  if (hasLyrics === false) return { ...EMPTY_LYRICS };
   try {
-    const { ruby = false, rubyMode = 'roman' } = opts;
     const url = `/lyrics/${trackId}${(translate || ruby) ? '?language=zh-Hans-CN' : ''}`;
-    const res = await fetch(url);
-    if (!res.ok) return { ...EMPTY_LYRICS };
-    const rawTtml = await res.text();
+    let rawTtml = null;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const res = await fetch(url, signal ? { signal } : undefined);
+        if (res.status === 404) return { ...EMPTY_LYRICS };
+        if (!res.ok) {
+          const err = new Error(`HTTP ${res.status}`);
+          if (res.status === 429 || (res.status >= 400 && res.status < 500)) err.noRetry = true;
+          throw err;
+        }
+        rawTtml = await res.text();
+        break;
+      } catch (err) {
+        if (err?.noRetry || signal?.aborted || err?.name === 'AbortError') throw err;
+        if (attempt >= LYRICS_ATTEMPTS) throw err;
+        console.warn(`[am-hook] 歌词获取失败，${attempt} 秒后重试`, err);
+        await wait(1000 * attempt, signal);
+      }
+    }
     let parsed = null;
     if (translate) parsed = ttmlToBilingualLrc(rawTtml, 'zh-Hans-CN');
     if (!parsed) parsed = ttmlToLrc(rawTtml);
@@ -808,6 +849,7 @@ export async function fetchLyricsData(trackId, translate = false, simplify = (s)
     }
     return parsed;
   } catch (err) {
+    if (throwOnError || signal?.aborted || err?.name === 'AbortError') throw err;
     console.warn('[am-hook] fetchLyricsData failed:', err);
     return { ...EMPTY_LYRICS };
   }
@@ -1022,6 +1064,7 @@ export async function fetchSongMeta(adamId, opts = {}) {
     releaseDate: a.releaseDate || '',
     durationMs: a.durationInMillis,
     explicit: a.contentRating === 'explicit',
+    hasLyrics: a.hasLyrics,
     url: a.url || '',
     resource: rawSong,
   };
@@ -1069,6 +1112,7 @@ export async function downloadDecryptedTrack(p) {
   const simplify = isEn ? ((s) => s) : (p.simplify || ((s) => s));
   const lyrOpts = p.lyricsOpts || { embedMode: 'lrc', saveFormats: [], translateOn: false };
   const shouldEmbed = lyrOpts.embedMode !== 'off';
+  const shouldSaveLyrics = Array.isArray(lyrOpts.saveFormats) && lyrOpts.saveFormats.length > 0;
 
   const track = await AmDecrypt.openTrack(p.m3u8Url, p.signal);
   const result = await AmDecrypt.download(track, {
@@ -1087,10 +1131,17 @@ export async function downloadDecryptedTrack(p) {
 
   try {
     const meta = p.meta || {};
-    const lyricsData = await fetchLyricsData(p.trackId, lyrOpts.translateOn && !meta.isChinese, simplify, {
-      ruby: Boolean(lyrOpts.rubyOn),
-      rubyMode: lyrOpts.rubyMode || 'roman',
-    });
+    const hasLyrics = meta.hasLyrics ?? meta.resource?.attributes?.hasLyrics;
+    // 既不内嵌也不保存外置歌词，或 amp-api 明确标出 hasLyrics: false 时不去 /lyrics 取
+    const wantLyrics = (shouldEmbed || shouldSaveLyrics) && hasLyrics !== false;
+    const lyricsData = wantLyrics
+      ? await fetchLyricsData(p.trackId, lyrOpts.translateOn && !meta.isChinese, simplify, {
+          ruby: Boolean(lyrOpts.rubyOn),
+          rubyMode: lyrOpts.rubyMode || 'roman',
+          signal: p.signal,
+          hasLyrics,
+        })
+      : { ...EMPTY_LYRICS };
 
     let embedLyricsText = '';
     if (shouldEmbed && lyricsData.hasLyrics) {
@@ -1129,6 +1180,7 @@ export async function downloadDecryptedTrack(p) {
     });
     return { blob: new Blob([bytes], { type: 'audio/mp4' }), size: bytes.length, tagged, lyricsData, dispose: async () => {} };
   } catch (err) {
+    if (p.signal?.aborted || err?.name === 'AbortError') throw err;
     // 注入失败也不能丢音频：退回原始解密产物
     console.error('[am-hook] 元数据/标签注入失败，返回未打标签音频:', err);
     return { blob: new Blob([rawBuf], { type: 'audio/mp4' }), size: rawBuf.byteLength, tagged: false, lyricsData: null, dispose: async () => {} };

@@ -55,6 +55,12 @@ async fn test_hook_disabled_rejects_proxy() {
         wrapper_rate: 0,
         wrapper_concurrency: 0,
         wrapper_auth: None,
+        client_rate: 0,
+        client_concurrency: 0,
+        amp_client_rate: 0,
+        amp_client_concurrency: 0,
+        client_ip_header: None,
+        exempt_loopback: true,
     };
     let state = Arc::new(AppState::with_config(config, 16));
     for path in ["P1263211745_default.m3u8", "P1263211745_A1468058171_audio_en_gr2768_mp4a-A6.m3u8", FILEURI] {

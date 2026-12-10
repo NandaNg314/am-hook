@@ -235,6 +235,18 @@ pub struct Config {
     pub wrapper_concurrency: usize,
     /// wrapper-lite 请求的 `Authorization` 头（已规范化），None 表示不发送
     pub wrapper_auth: Option<String>,
+    /// 每个客户端 IP 每分钟转发 wrapper-lite 的请求上限（不含 `/status`），0 表示不限
+    pub client_rate: u32,
+    /// 每个客户端 IP 同时转发 wrapper-lite 的请求上限（不含 `/status`），超出的排队，0 表示不限
+    pub client_concurrency: usize,
+    /// 每个客户端 IP 每分钟经 amp-api 代理（`/amp`、`/station`）的请求上限，0 表示不限
+    pub amp_client_rate: u32,
+    /// 每个客户端 IP 同时经 amp-api 代理的请求上限，超出的排队，0 表示不限
+    pub amp_client_concurrency: usize,
+    /// 取客户端 IP 的请求头（小写，由本地反向代理设置），None 表示用 TCP 对端地址
+    pub client_ip_header: Option<String>,
+    /// 是否豁免纯本机环回直连（无任何代理转发头，供 `am-cloud`/`am-tgbot` 内部调用）
+    pub exempt_loopback: bool,
 }
 
 pub struct AppState {
@@ -257,6 +269,10 @@ pub struct AppState {
     pub segments: SegmentCache,
     /// amp-api（Apple Music 目录 / 搜索）代理：专用连接、developer token 与响应缓存
     pub amp: Arc<crate::amp::Amp>,
+    /// wrapper-lite 转发按客户端 IP 限流（见 [`crate::limit`]）
+    pub client_limit: crate::limit::ClientLimit,
+    /// amp-api 代理按客户端 IP 限流（见 [`crate::limit`]）
+    pub amp_client_limit: crate::limit::ClientLimit,
     /// `/status` 的 10 秒共用缓存
     pub status_cache: crate::ui::StatusCache,
 }
@@ -276,6 +292,12 @@ impl AppState {
                 wrapper_rate: 24,
                 wrapper_concurrency: 24,
                 wrapper_auth: None,
+                client_rate: 0,
+                client_concurrency: 0,
+                amp_client_rate: 0,
+                amp_client_concurrency: 0,
+                client_ip_header: None,
+                exempt_loopback: true,
             },
             cache_mb,
         )
@@ -329,6 +351,18 @@ impl AppState {
             .expect("Failed to build Gofile HTTP client");
         let amp = Arc::new(crate::amp::Amp::new(config.amp_cache_mb * 1024 * 1024));
         let wrapper = crate::wrapper::Wrapper::new(&config);
+        let client_limit = crate::limit::ClientLimit::new(
+            config.client_rate,
+            config.client_concurrency,
+            config.client_ip_header.as_deref(),
+            config.exempt_loopback,
+        );
+        let amp_client_limit = crate::limit::ClientLimit::new(
+            config.amp_client_rate,
+            config.amp_client_concurrency,
+            config.client_ip_header.as_deref(),
+            config.exempt_loopback,
+        );
         Self {
             config,
             http_client,
@@ -341,6 +375,8 @@ impl AppState {
             tracks: Mutex::default(),
             segments: SegmentCache::new(cache_mb.max(16) * 1024 * 1024),
             amp,
+            client_limit,
+            amp_client_limit,
             status_cache: Default::default(),
         }
     }

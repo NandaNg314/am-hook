@@ -34,6 +34,42 @@ pub struct Cli {
     #[arg(long, env = "AM_HOOK_WRAPPER_AUTH", hide_env_values = true)]
     pub wrapper_auth: Option<String>,
 
+    /// Max wrapper-lite requests relayed per client IP in any 60 seconds (/status not
+    /// counted); further requests get HTTP 429 with Retry-After. 0 = unlimited
+    #[arg(long, default_value_t = 0)]
+    pub client_rate: u32,
+
+    /// Max wrapper-lite requests relayed at once per client IP (/status not counted);
+    /// further requests wait, so one visitor's burst cannot hold every
+    /// --wrapper-concurrency permit. 0 = unlimited
+    #[arg(long, default_value_t = 0)]
+    pub client_concurrency: usize,
+
+    /// Max amp-api proxy requests (/amp/*, /station/*; cache hits included) per client IP
+    /// in any 60 seconds; further requests get HTTP 429 with Retry-After. Apple rate-limits
+    /// this server's IP as a whole, so one visitor's flood would otherwise hit everyone.
+    /// 0 = unlimited
+    #[arg(long, default_value_t = 0)]
+    pub amp_client_rate: u32,
+
+    /// Max amp-api proxy requests handled at once per client IP; further requests wait.
+    /// 0 = unlimited
+    #[arg(long, default_value_t = 0)]
+    pub amp_client_concurrency: usize,
+
+    /// Request header holding the client IP, set by the local reverse proxy in front
+    /// (e.g. X-Forwarded-For, X-Real-IP, CF-Connecting-IP; only read when the TCP peer is
+    /// loopback, taking the rightmost valid IP of a comma-separated list).
+    /// Default: the TCP peer address
+    #[arg(long)]
+    pub client_ip_header: Option<String>,
+
+    /// Disable per-client rate/concurrency exemption for direct loopback connections
+    /// (by default, local services connecting directly to 127.0.0.1/::1 without any
+    /// proxy forwarding headers are exempt)
+    #[arg(long)]
+    pub no_exempt_loopback: bool,
+
     /// Enable server-side decryption: serve decrypted media m3u8 / media file URLs
     /// (for VLC, IDM, etc.). Off by default to save server bandwidth; the web UI
     /// then decrypts in the browser and the server only provides master m3u8 and
@@ -93,6 +129,10 @@ impl Cli {
             Some(raw) => crate::wrapper::normalize_authorization(raw)?,
             None => None,
         };
+        let client_ip_header = match &self.client_ip_header {
+            Some(raw) => crate::limit::parse_ip_header(raw)?,
+            None => None,
+        };
         Ok(Config {
             wrapper_url: self.wrapper_url.trim_end_matches('/').to_string(),
             hook: self.hook,
@@ -104,6 +144,12 @@ impl Cli {
             wrapper_rate: self.wrapper_rate,
             wrapper_concurrency: self.wrapper_concurrency,
             wrapper_auth,
+            client_rate: self.client_rate,
+            client_concurrency: self.client_concurrency,
+            amp_client_rate: self.amp_client_rate,
+            amp_client_concurrency: self.amp_client_concurrency,
+            client_ip_header,
+            exempt_loopback: !self.no_exempt_loopback,
         })
     }
 }

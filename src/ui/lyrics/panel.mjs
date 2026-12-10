@@ -141,6 +141,28 @@ function savePrefs(prefs) {
   try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)); } catch { /* 只在本次会话生效 */ }
 }
 
+/** Apple 歌词获取失败（不含没有歌词的 404）时的总尝试次数 */
+const LYRICS_ATTEMPTS = 3;
+
+/** 等待 ms 毫秒；取消时立即以 AbortError 结束 */
+function wait(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason || new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason || new DOMException('Aborted', 'AbortError'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 /** AMLL TTML DB（https://amll.dev/reference/http-api/native）：按 Apple Music 歌曲 ID 取 TTML，未收录时为 null */
 const AMLL_API = 'https://api.amll.dev';
 async function fetchAmll(adamId) {
@@ -293,6 +315,7 @@ export function mountLyrics({ root, toggle, bar, player, getMeta, t, notify, onL
   // 选了 AMLL 歌词库却显示 Apple Music 歌词的原因：'missing'（未收录）或 'failed'（请求失败）
   let amllStatus = null;
   let request = null;
+  let lyricsController = null;
   // 这首歌各来源取到的结果（见 loadLyrics）
   let sources = {};
   // 每次切歌或改歌词来源加一，较早的请求返回时据此忽略
@@ -727,13 +750,24 @@ export function mountLyrics({ root, toggle, bar, player, getMeta, t, notify, onL
    * 按歌词来源取一首歌的歌词：{ song, text, source, authors, amllStatus }，没有歌词时只有 amllStatus。
    * 选了 AMLL 歌词库时先查它，未收录、请求失败或解析不了时记下原因，改用 Apple Music 歌词。
    */
-  async function loadLyrics(id) {
+  async function loadLyrics(id, signal, stale) {
     // 这首歌各来源的结果记在 sources 里，来回切换来源时不重复请求；AMLL 歌词库未收录时不记，下次选择时重新查
     const cache = sources;
-    const remember = (source, fetcher) => (cache[source] ??= fetcher().then((result) => {
-      if (!result && source === 'amll') delete cache[source];
-      return result;
-    }, (error) => { delete cache[source]; throw error; }));
+    // 按 { promise, signal } 缓存：切源中止旧请求时绝不复用已被 abort 毒化的 Promise，且仅清理自身条目
+    const remember = (source, fetcher, sig) => {
+      const existing = cache[source];
+      if (existing && !existing.signal?.aborted) return existing.promise;
+      const entry = { signal: sig, promise: null };
+      entry.promise = fetcher().then((result) => {
+        if (!result && source === 'amll' && cache[source] === entry) delete cache[source];
+        return result;
+      }, (error) => {
+        if (cache[source] === entry) delete cache[source];
+        throw error;
+      });
+      cache[source] = entry;
+      return entry.promise;
+    };
     const parse = (result) => {
       const parsed = result && parseTTML(result.text);
       return parsed?.lines.length ? { ...result, song: parsed } : null;
@@ -741,7 +775,7 @@ export function mountLyrics({ root, toggle, bar, player, getMeta, t, notify, onL
     let status = null;
     if (prefs.source === 'amll') {
       try {
-        const found = parse(await remember('amll', () => fetchAmll(id)));
+        const found = parse(await remember('amll', () => fetchAmll(id), signal));
         if (found) return { ...found, amllStatus: status };
         status = 'missing';
       } catch (error) {
@@ -751,11 +785,25 @@ export function mountLyrics({ root, toggle, bar, player, getMeta, t, notify, onL
     }
     const apple = await remember('apple', async () => {
       const language = await (async () => globalThis.AmI18n?.catalogLang(getMeta()?.country || country))().catch(() => undefined);
-      const response = await fetch(`/lyrics/${id}${language ? `?language=${encodeURIComponent(language)}` : ''}`);
-      if (response.status === 404) return null;
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      return { text: await response.text(), source: 'apple' };
-    });
+      const url = `/lyrics/${id}${language ? `?language=${encodeURIComponent(language)}` : ''}`;
+      for (let attempt = 1; ; attempt++) {
+        if (signal?.aborted || stale()) throw signal?.reason || new DOMException('Aborted', 'AbortError');
+        try {
+          const response = await fetch(url, signal ? { signal } : undefined);
+          if (response.status === 404) return null;
+          if (!response.ok) {
+            const err = new Error(`HTTP ${response.status}`);
+            if (response.status === 429 || (response.status >= 400 && response.status < 500)) err.noRetry = true;
+            throw err;
+          }
+          return { text: await response.text(), source: 'apple' };
+        } catch (error) {
+          if (error?.noRetry || signal?.aborted || stale() || attempt >= LYRICS_ATTEMPTS) throw error;
+          console.warn(`[am-hook] 歌词获取失败，${attempt} 秒后重试`, error);
+          await wait(1000 * attempt, signal);
+        }
+      }
+    }, signal);
     return { ...parse(apple), amllStatus: status };
   }
 
@@ -765,8 +813,11 @@ export function mountLyrics({ root, toggle, bar, player, getMeta, t, notify, onL
       const id = adamId;
       const current = ++generation;
       const stale = () => current !== generation; // 已切换到另一首歌或改了歌词来源
+      lyricsController?.abort();
+      const controller = new AbortController();
+      lyricsController = controller;
       toggle.setAttribute('aria-busy', 'true');
-      request = loadLyrics(id)
+      request = loadLyrics(id, controller.signal, stale)
         .then((result) => {
           if (stale()) return;
           if (!result.song) {
@@ -822,6 +873,8 @@ export function mountLyrics({ root, toggle, bar, player, getMeta, t, notify, onL
     request = null;
     sources = {};
     generation++;
+    lyricsController?.abort();
+    lyricsController = null;
     unavailable = false;
     toggle.removeAttribute('aria-busy');
     credits.replaceChildren();

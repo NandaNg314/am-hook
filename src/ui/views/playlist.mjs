@@ -74,7 +74,7 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
     'include[songs]': 'artists',
     'include[music-videos]': 'artists',
     'fields[artists]': 'name,artwork,url',
-    'fields[songs]': 'name,artistName,curatorName,composerName,artwork,playParams,contentRating,albumName,url,durationInMillis,audioTraits,extendedAssetUrls',
+    'fields[songs]': 'name,artistName,curatorName,composerName,artwork,playParams,contentRating,albumName,url,durationInMillis,audioTraits,extendedAssetUrls,hasLyrics',
     'fields[albums]': 'name,artwork,playParams,url',
   };
   const PLAYLIST_PARAMS = {
@@ -1049,7 +1049,10 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
               ? attr.artwork.url.replace('{w}', 600).replace('{h}', 600).replace('{c}', 'bb').replace('{f}', 'jpg')
               : '',
             isChinese: false,
+            hasLyrics: attr.hasLyrics,
           };
+        } else if (songMeta.hasLyrics === undefined && attr.hasLyrics !== undefined) {
+          songMeta.hasLyrics = attr.hasLyrics;
         }
 
         const normArtist = normalizeArtistName(songMeta.artist || attr.artistName || '');

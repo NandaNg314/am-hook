@@ -230,7 +230,7 @@ fn decode_query(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn format_elapsed(elapsed: Duration) -> String {
+pub(crate) fn format_elapsed(elapsed: Duration) -> String {
     let ms = elapsed.as_secs_f64() * 1000.0;
     if ms >= 1000.0 {
         format!("{:.2} s", ms / 1000.0)
@@ -261,6 +261,16 @@ pub fn print_banner(listen: SocketAddr, config: &Config, lru_cache_mb: usize) {
         limit(config.wrapper_rate as usize, "req/s"),
         limit(config.wrapper_concurrency, "concurrent")
     ));
+    let loopback_note = if config.exempt_loopback { " · direct loopback exempt" } else { "" };
+    if config.client_rate > 0 || config.client_concurrency > 0 {
+        let source = config.client_ip_header.as_deref().unwrap_or("peer address");
+        let per_client = format!(
+            "{}, {}",
+            limit(config.client_rate as usize, "req/min"),
+            limit(config.client_concurrency, "concurrent")
+        );
+        lines.push(format!("                per client {per_client} · IP from {source}{loopback_note}"));
+    }
     if config.hook {
         lines.push("  Decryption    browser + server-side proxy (--hook)".into());
         lines.push(format!(
@@ -278,6 +288,15 @@ pub fn print_banner(listen: SocketAddr, config: &Config, lru_cache_mb: usize) {
         secs => format!("keep-alive {secs}s"),
     };
     lines.push(format!("  amp-api       warm connection, {keepalive}, response cache {} MB", config.amp_cache_mb));
+    if config.amp_client_rate > 0 || config.amp_client_concurrency > 0 {
+        let source = config.client_ip_header.as_deref().unwrap_or("peer address");
+        let per_client = format!(
+            "{}, {}",
+            limit(config.amp_client_rate as usize, "req/min"),
+            limit(config.amp_client_concurrency, "concurrent")
+        );
+        lines.push(format!("                per client {per_client} · IP from {source}{loopback_note}"));
+    }
     lines.push("  Pages         home & search · new · top charts · song · album · playlist · artist".into());
     lines.push("                music video · post · room · multi-room · grouping · curator".into());
     lines.push("  Features      lyrics · motion artwork · ALAC / FLAC / Dolby Atmos (EC-3) · MV PlayReady".into());
