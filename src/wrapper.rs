@@ -6,13 +6,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use am_mp4::{key_from_json, DecryptKey};
 use bytes::Bytes;
 use reqwest::header::{HeaderValue, AUTHORIZATION, RETRY_AFTER};
 use reqwest::{Client, Method, RequestBuilder, StatusCode};
 use serde::Deserialize;
 use serde_json::value::RawValue;
-use temari::rounds::Template;
-use temari::template::template_from_json;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
@@ -138,10 +137,10 @@ impl Wrapper {
         result
     }
 
-    /// 从 `/key` 接口获取 `data` 并解析为解密模板
-    pub async fn fetch_key_template(&self, adam_id: &str, uri: &str) -> Result<Template, String> {
+    /// 从 `/key` 接口获取 `data` 并双模解析为解密密钥（Temari 模板或 Hiro AES-128-CBC 明文密钥）
+    pub async fn fetch_key_template(&self, adam_id: &str, uri: &str) -> Result<DecryptKey, String> {
         let data = self.fetch_key_json(adam_id, uri).await?;
-        template_from_json(&data).map_err(|e| format!("Temari failed to parse template: {e}"))
+        key_from_json(&data).map_err(|e| format!("Failed to parse decryption key: {e}"))
     }
 
     /// 从 `/key` 接口获取原始模板 JSON（响应中的 `data` 字段），供浏览器端解密使用
@@ -439,5 +438,28 @@ mod tests {
         wrapper.send(wrapper.get("/status")).await.unwrap();
         assert!(start.elapsed() < hold / 2, "connect failure released the permit at once");
         assert_eq!(wrapper.held_permits(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_fetch_key_template_accepts_hiro_aes128_cbc_json() {
+        let app = axum::Router::new().route(
+            "/key",
+            axum::routing::get(|| async {
+                r#"{"code":0,"msg":"SUCCESS","data":{"format":"aes-128-cbc","key":"2b7e151628aed2a6abf7158809cf4f3c","iv":"000102030405060708090a0b0c0d0e0f","keyUri":"skd://example/1"}}"#
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let wrapper = Wrapper::new(&config(url, 0, 2, None));
+        let key = wrapper.fetch_key_template("1440000000", "skd://example/1").await.unwrap();
+        match key {
+            DecryptKey::Aes128Cbc { key, iv } => {
+                assert_eq!(key[0], 0x2b);
+                assert_eq!(iv[15], 0x0f);
+            }
+            DecryptKey::Template(_) => panic!("expected Aes128Cbc key from Hiro response"),
+        }
     }
 }

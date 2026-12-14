@@ -9,7 +9,7 @@ use bytes::Bytes;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use tracing::{debug, info, warn};
 
-use am_mp4::{alac_track, repair_alac_fragment, decrypt_fragment, fixed_template, patch_init_segment};
+use am_mp4::{alac_track, decrypt_fragment_with_key, fixed_key, patch_init_segment, repair_alac_fragment};
 
 use crate::m3u8::{
     is_charts_path, is_editorial_link, is_library_path, parse_album_link, parse_artist_link, parse_media_m3u8, parse_mv_link, parse_playlist_link,
@@ -432,8 +432,8 @@ async fn load_segment(state: &AppState, track: &Arc<Track>, target: &str, idx: u
             let out = tokio::task::spawn_blocking(move || {
                 let mut out = match (seg.key, tmpl) {
                     (KeyKind::None, _) => raw.to_vec(),
-                    (KeyKind::Fixed, _) => decrypt_fragment(&raw, fixed_template())?,
-                    (KeyKind::Track, Some(t)) => decrypt_fragment(&raw, &t)?,
+                    (KeyKind::Fixed, _) => decrypt_fragment_with_key(&raw, fixed_key())?,
+                    (KeyKind::Track, Some(t)) => decrypt_fragment_with_key(&raw, &t)?,
                     (KeyKind::Track, None) => {
                         return Err(format!("decryption template missing for segment {idx} (key #{})", seg.key_index));
                     }

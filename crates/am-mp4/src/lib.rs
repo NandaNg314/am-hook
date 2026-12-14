@@ -1,8 +1,12 @@
 //! ISOBMFF 处理：按 box 树精确定位（不做字节扫描），所有改写都保持字节长度不变，
 //! 保证 HTTP Range 偏移与上游完全一致。
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::OnceLock;
+
+use aes::cipher::{BlockDecrypt, KeyInit};
+use aes::Aes128;
 
 mod alac;
 pub use alac::{alac_track, repair_alac_fragment, AlacTrack};
@@ -10,6 +14,16 @@ pub use alac::{alac_track, repair_alac_fragment, AlacTrack};
 pub use temari::rounds::Template;
 pub use temari::template::template_from_json;
 use temari::rounds::{decrypt_ranges_in_place, decrypt_ranges_par};
+use temari::template::parse_flat_json;
+
+/// 轨道解密密钥：同时兼容 wrapper-lite 的 Temari 白盒模板与 Hiro 的明文 AES-128 Key + IV。
+#[derive(Clone)]
+pub enum DecryptKey {
+    /// wrapper-lite 返回的 FairPlay 白盒模板（R1→R2→R3→CBC）
+    Template(Box<Template>),
+    /// Hiro 返回的明文 AES-128 Key + 16 字节 IV（per-sample AES-128-CBC）
+    Aes128Cbc { key: [u8; 16], iv: [u8; 16] },
+}
 
 /// 每条轨道第一个 fragment 使用的固定 key
 pub const FIXED_KEY_URI: &str = "skd://itunes.apple.com/P000000000/s1/e1";
@@ -19,6 +33,126 @@ pub const FIXED_TEMPLATE_JSON: &str = include_str!("fixed_template.json");
 pub fn fixed_template() -> &'static Template {
     static FIXED: OnceLock<Template> = OnceLock::new();
     FIXED.get_or_init(|| template_from_json(FIXED_TEMPLATE_JSON).expect("embedded fixed template must parse"))
+}
+
+/// 内嵌固定 key 的统一 [`DecryptKey`] 视图（供服务端与 wasm 共用）
+pub fn fixed_key() -> &'static DecryptKey {
+    static FIXED_KEY: OnceLock<DecryptKey> = OnceLock::new();
+    FIXED_KEY.get_or_init(|| DecryptKey::Template(Box::new(fixed_template().clone())))
+}
+
+/// 双模解析 `/key` 接口返回的 `data` JSON：
+/// - 含 `ctx` 与 `state` 字段：按旧版 wrapper-lite Temari 模板解析；
+/// - 含 `key` 与 `iv` 字段：按 Hiro 明文 AES-128-CBC 解析（支持 32 位 hex 或 16 字节 base64）。
+pub fn key_from_json(json: &str) -> Result<DecryptKey, String> {
+    let mut map: HashMap<String, String> = HashMap::new();
+    for (k, v) in parse_flat_json(json) {
+        map.insert(k, v);
+    }
+    if map.contains_key("ctx") && map.contains_key("state") {
+        return template_from_json(json).map(|t| DecryptKey::Template(Box::new(t)));
+    }
+    if let (Some(raw_key), Some(raw_iv)) = (map.get("key"), map.get("iv")) {
+        if let Some(fmt) = map.get("format") {
+            let fmt_trimmed = fmt.trim();
+            if !fmt_trimmed.is_empty() && !fmt_trimmed.eq_ignore_ascii_case("aes-128-cbc") {
+                return Err(format!("Unsupported key format: {fmt_trimmed}"));
+            }
+        }
+        let key = decode_16_bytes(raw_key, "key")?;
+        let iv = decode_16_bytes(raw_iv, "iv")?;
+        return Ok(DecryptKey::Aes128Cbc { key, iv });
+    }
+    Err("Key JSON missing either Temari (ctx/state) or AES-128-CBC (key/iv) fields".into())
+}
+
+fn decode_16_bytes(raw: &str, field: &str) -> Result<[u8; 16], String> {
+    let trimmed = raw.trim();
+    let hex_body = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")).unwrap_or(trimmed);
+    if hex_body.len() == 32 && hex_body.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut out = [0u8; 16];
+        for (i, chunk) in hex_body.as_bytes().chunks_exact(2).enumerate() {
+            let hi = hex_nibble(chunk[0]).ok_or_else(|| format!("Invalid hex in {field}"))?;
+            let lo = hex_nibble(chunk[1]).ok_or_else(|| format!("Invalid hex in {field}"))?;
+            out[i] = (hi << 4) | lo;
+        }
+        return Ok(out);
+    }
+    let decoded = decode_base64_strict(trimmed).map_err(|e| format!("Invalid {field} encoding: {e}"))?;
+    if decoded.len() != 16 {
+        return Err(format!("{field} must decode to 16 bytes, got {}", decoded.len()));
+    }
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&decoded);
+    Ok(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_base64_strict(input: &str) -> Result<Vec<u8>, &'static str> {
+    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if bytes.is_empty() {
+        return Err("empty value");
+    }
+    let trimmed_len = bytes.iter().rposition(|&b| b != b'=').map_or(0, |i| i + 1);
+    let pad = bytes.len() - trimmed_len;
+    if pad > 2 || trimmed_len % 4 == 1 {
+        return Err("malformed base64 length");
+    }
+    let mut out = Vec::with_capacity((trimmed_len * 3) / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for &b in &bytes[..trimmed_len] {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return Err("invalid base64 character"),
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    Ok(out)
+}
+
+/// 按 Apple FairPlay SAMPLE-AES 音频语义原地解密单个 sample：
+/// 每个 sample 独立以 `iv` 初始化 AES-128-CBC，解密 16 字节对齐前缀，尾部不足 16 字节原样保留。
+fn decrypt_sample_aes128_cbc_in_place(cipher: &Aes128, iv: &[u8; 16], sample: &mut [u8]) {
+    let aligned = (sample.len() / 16) * 16;
+    if aligned == 0 {
+        return;
+    }
+    let mut prev = *iv;
+    for chunk in sample[..aligned].chunks_exact_mut(16) {
+        let mut ct = [0u8; 16];
+        ct.copy_from_slice(chunk);
+        let mut block = aes::Block::from(ct);
+        cipher.decrypt_block(&mut block);
+        for i in 0..16 {
+            chunk[i] = block[i] ^ prev[i];
+        }
+        prev = ct;
+    }
+}
+
+fn decrypt_ranges_aes128_cbc_in_place(key: &[u8; 16], iv: &[u8; 16], buf: &mut [u8], samples: &[Range<usize>]) {
+    let cipher = Aes128::new_from_slice(key).expect("AES-128 key is 16 bytes");
+    for r in samples {
+        decrypt_sample_aes128_cbc_in_place(&cipher, iv, &mut buf[r.clone()]);
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -134,6 +268,29 @@ fn patch_trak(src: &[u8], trak: &BoxHeader, renames: &mut Renames, wipes: &mut V
         renames.push((sinf.start, *b"free"));
         wipes.push(sinf.body..sinf.end);
     }
+}
+
+/// 使用统一 [`DecryptKey`]（Temari 模板或 Hiro AES-128-CBC 明文密钥）解密一个媒体分片 (moof + mdat)。
+pub fn decrypt_fragment_with_key(frag: &[u8], key: &DecryptKey) -> Result<Vec<u8>, String> {
+    let (samples, renames) = scan_fragment(frag)?;
+    let mut out = frag.to_vec();
+    apply_renames(&mut out, &renames);
+    match key {
+        DecryptKey::Template(tmpl) => decrypt_ranges_par(tmpl, frag, &samples, &mut out),
+        DecryptKey::Aes128Cbc { key, iv } => decrypt_ranges_aes128_cbc_in_place(key, iv, &mut out, &samples),
+    }
+    Ok(out)
+}
+
+/// [`decrypt_fragment_with_key`] 的原地单线程版本，供浏览器 wasm 使用。
+pub fn decrypt_fragment_in_place_with_key(frag: &mut [u8], key: &DecryptKey) -> Result<(), String> {
+    let (samples, renames) = scan_fragment(frag)?;
+    apply_renames(frag, &renames);
+    match key {
+        DecryptKey::Template(tmpl) => decrypt_ranges_in_place(tmpl, frag, &samples),
+        DecryptKey::Aes128Cbc { key, iv } => decrypt_ranges_aes128_cbc_in_place(key, iv, frag, &samples),
+    }
+    Ok(())
 }
 
 /// 解密一个媒体分片 (moof + mdat)：
@@ -378,5 +535,108 @@ mod tests {
     #[test]
     fn test_fixed_template_loads() {
         assert_eq!(fixed_template().ctx.len(), temari::rounds::CTX_SIZE);
+        assert!(matches!(fixed_key(), DecryptKey::Template(_)));
+    }
+
+    #[test]
+    fn test_aes128_cbc_nist_sp800_38a_vector() {
+        // NIST SP 800-38A F.2.2 CBC-AES128.Decrypt (前两块 + 5 字节未对齐明文尾)
+        let key = decode_16_bytes("2b7e151628aed2a6abf7158809cf4f3c", "key").unwrap();
+        let iv = decode_16_bytes("000102030405060708090a0b0c0d0e0f", "iv").unwrap();
+        let mut buf: Vec<u8> = [
+            0x76, 0x49, 0xab, 0xac, 0x81, 0x19, 0xb2, 0x46, 0xce, 0xe9, 0x8e, 0x9b, 0x12, 0xe9, 0x19, 0x7d,
+            0x50, 0x86, 0xcb, 0x9b, 0x50, 0x72, 0x19, 0xee, 0x95, 0xdb, 0x11, 0x3a, 0x91, 0x76, 0x78, 0xb2,
+            0xde, 0xad, 0xbe, 0xef, 0x42,
+        ]
+        .to_vec();
+        let expected: [u8; 37] = [
+            0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93, 0x17, 0x2a,
+            0xae, 0x2d, 0x8a, 0x57, 0x1e, 0x03, 0xac, 0x9c, 0x9e, 0xb7, 0x6f, 0xac, 0x45, 0xaf, 0x8e, 0x51,
+            0xde, 0xad, 0xbe, 0xef, 0x42,
+        ];
+        let cipher = Aes128::new_from_slice(&key).unwrap();
+        decrypt_sample_aes128_cbc_in_place(&cipher, &iv, &mut buf);
+        assert_eq!(buf.as_slice(), &expected);
+    }
+
+    #[test]
+    fn test_key_from_json_dual_mode() {
+        assert!(matches!(key_from_json(FIXED_TEMPLATE_JSON).unwrap(), DecryptKey::Template(_)));
+
+        let hex_json = r#"{"format":"aes-128-cbc","key":"2b7e151628aed2a6abf7158809cf4f3c","iv":"000102030405060708090a0b0c0d0e0f","keyUri":"skd://example"}"#;
+        match key_from_json(hex_json).unwrap() {
+            DecryptKey::Aes128Cbc { key, iv } => {
+                assert_eq!(key[0], 0x2b);
+                assert_eq!(iv[15], 0x0f);
+            }
+            _ => panic!("expected Aes128Cbc"),
+        }
+
+        // base64 16B key/iv (含/不含 '=' 填充)
+        let b64_json = r#"{"key":"K34VFiiu0qar9xWICc9PPA==","iv":"AAECAwQFBgcICQoLDA0ODw"}"#;
+        match key_from_json(b64_json).unwrap() {
+            DecryptKey::Aes128Cbc { key, iv } => {
+                assert_eq!(key, decode_16_bytes("2b7e151628aed2a6abf7158809cf4f3c", "key").unwrap());
+                assert_eq!(iv, decode_16_bytes("000102030405060708090a0b0c0d0e0f", "iv").unwrap());
+            }
+            _ => panic!("expected Aes128Cbc from base64"),
+        }
+
+        assert!(key_from_json(r#"{"format":"aes-128-ctr","key":"2b7e151628aed2a6abf7158809cf4f3c","iv":"000102030405060708090a0b0c0d0e0f"}"#).is_err());
+        assert!(key_from_json(r#"{"key":"deadbeef","iv":"000102030405060708090a0b0c0d0e0f"}"#).is_err());
+        assert!(key_from_json(r#"{"foo":"bar"}"#).is_err());
+    }
+
+    #[test]
+    fn test_decrypt_fragment_with_aes128_cbc_resets_iv_per_sample_and_keeps_tail() {
+        let key_obj = key_from_json(
+            r#"{"format":"aes-128-cbc","key":"2b7e151628aed2a6abf7158809cf4f3c","iv":"000102030405060708090a0b0c0d0e0f"}"#,
+        )
+        .unwrap();
+
+        // sample 1 = 37B（两块 NIST 密文 + 5B 尾）, sample 2 = 15B（短于 1 块，全保留）, sample 3 = 16B（一块 NIST 密文，IV 重置）
+        let s1: [u8; 37] = [
+            0x76, 0x49, 0xab, 0xac, 0x81, 0x19, 0xb2, 0x46, 0xce, 0xe9, 0x8e, 0x9b, 0x12, 0xe9, 0x19, 0x7d,
+            0x50, 0x86, 0xcb, 0x9b, 0x50, 0x72, 0x19, 0xee, 0x95, 0xdb, 0x11, 0x3a, 0x91, 0x76, 0x78, 0xb2,
+            0x11, 0x22, 0x33, 0x44, 0x55,
+        ];
+        let s2: [u8; 15] = [0xaa; 15];
+        let s3: [u8; 16] = [
+            0x76, 0x49, 0xab, 0xac, 0x81, 0x19, 0xb2, 0x46, 0xce, 0xe9, 0x8e, 0x9b, 0x12, 0xe9, 0x19, 0x7d,
+        ];
+
+        let tfhd = mk_box(b"tfhd", &full(0x020000, &1u32.to_be_bytes()));
+        let senc = mk_box(b"senc", &full(0, &[0; 4]));
+        let trun_len = 8 + 4 + 4 + 4 + 3 * 4;
+        let traf_len = 8 + tfhd.len() + senc.len() + trun_len;
+        let moof_len = 8 + traf_len;
+        let mut trun_rest = 3u32.to_be_bytes().to_vec();
+        trun_rest.extend_from_slice(&((moof_len + 8) as u32).to_be_bytes());
+        trun_rest.extend_from_slice(&(s1.len() as u32).to_be_bytes());
+        trun_rest.extend_from_slice(&(s2.len() as u32).to_be_bytes());
+        trun_rest.extend_from_slice(&(s3.len() as u32).to_be_bytes());
+        let trun = mk_box(b"trun", &full(0x0201, &trun_rest));
+        let traf = mk_box(b"traf", &[tfhd, senc, trun].concat());
+        let mut frag = mk_box(b"moof", &traf);
+        assert_eq!(frag.len(), moof_len);
+        let mut mdat_body = Vec::new();
+        mdat_body.extend_from_slice(&s1);
+        mdat_body.extend_from_slice(&s2);
+        mdat_body.extend_from_slice(&s3);
+        frag.extend_from_slice(&mk_box(b"mdat", &mdat_body));
+
+        let out = decrypt_fragment_with_key(&frag, &key_obj).unwrap();
+        let mut in_place = frag.clone();
+        decrypt_fragment_in_place_with_key(&mut in_place, &key_obj).unwrap();
+        assert_eq!(in_place, out);
+
+        let mdat = &out[moof_len + 8..];
+        let exp_b1 = [0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93, 0x17, 0x2a];
+        let exp_b2 = [0xae, 0x2d, 0x8a, 0x57, 0x1e, 0x03, 0xac, 0x9c, 0x9e, 0xb7, 0x6f, 0xac, 0x45, 0xaf, 0x8e, 0x51];
+        assert_eq!(&mdat[0..16], &exp_b1);
+        assert_eq!(&mdat[16..32], &exp_b2);
+        assert_eq!(&mdat[32..37], &[0x11, 0x22, 0x33, 0x44, 0x55]);
+        assert_eq!(&mdat[37..52], &s2);
+        assert_eq!(&mdat[52..68], &exp_b1, "sample 3 must reset IV independently");
     }
 }

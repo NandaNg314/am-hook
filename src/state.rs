@@ -4,9 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use am_mp4::DecryptKey;
 use bytes::Bytes;
 use lru::LruCache;
-use temari::rounds::Template;
 use tokio::sync::{watch, OnceCell};
 
 /// 每个分片在 m3u8 中对应的加密密钥类型。
@@ -49,7 +49,7 @@ struct FetchState {
 /// 每个不同的 key URI 各占一个槽位，模板与失败退避互不影响。
 pub struct KeySlot {
     uri: Arc<str>,
-    template: watch::Sender<Option<Arc<Template>>>,
+    template: watch::Sender<Option<Arc<DecryptKey>>>,
     fetch: Mutex<FetchState>,
 }
 
@@ -62,11 +62,11 @@ impl KeySlot {
         &self.uri
     }
 
-    pub fn template(&self) -> Option<Arc<Template>> {
+    pub fn template(&self) -> Option<Arc<DecryptKey>> {
         self.template.borrow().clone()
     }
 
-    pub fn set_template(&self, template: Template) {
+    pub fn set_template(&self, template: DecryptKey) {
         self.template.send_replace(Some(Arc::new(template)));
     }
 
@@ -153,27 +153,27 @@ impl Track {
         now_ms().saturating_sub(self.last_accessed_ms.load(Ordering::Relaxed)) > ttl.as_millis() as u64
     }
 
-    pub fn template(&self) -> Option<Arc<Template>> {
+    pub fn template(&self) -> Option<Arc<DecryptKey>> {
         self.template_for(0)
     }
 
-    /// 指定密钥槽位的模板（未就绪时为 None）
-    pub fn template_for(&self, key_index: u8) -> Option<Arc<Template>> {
+    /// 指定密钥槽位的解密密钥（未就绪时为 None）
+    pub fn template_for(&self, key_index: u8) -> Option<Arc<DecryptKey>> {
         self.keys.get(key_index as usize).and_then(|k| k.template())
     }
 
-    pub fn set_template(&self, template: Template) {
+    pub fn set_template(&self, template: DecryptKey) {
         if let Some(slot) = self.keys.first() {
             slot.set_template(template);
         }
     }
 
-    pub async fn wait_template(&self, timeout: Duration) -> Result<Arc<Template>, String> {
+    pub async fn wait_template(&self, timeout: Duration) -> Result<Arc<DecryptKey>, String> {
         self.wait_template_for(0, timeout).await
     }
 
-    /// 等待指定密钥槽位的模板：多密钥轮换时不同分片可能对应不同密钥，必须按分片取
-    pub async fn wait_template_for(&self, key_index: u8, timeout: Duration) -> Result<Arc<Template>, String> {
+    /// 等待指定密钥槽位的解密密钥：多密钥轮换时不同分片可能对应不同密钥，必须按分片取
+    pub async fn wait_template_for(&self, key_index: u8, timeout: Duration) -> Result<Arc<DecryptKey>, String> {
         let Some(slot) = self.keys.get(key_index as usize) else {
             return Err(format!("no decryption key #{key_index} (adamId={})", self.adam_id));
         };
@@ -593,11 +593,11 @@ mod tests {
             ],
         );
         let template = || {
-            temari::rounds::Template::new(
+            DecryptKey::Template(Box::new(temari::rounds::Template::new(
                 vec![0u8; 32],
                 [0u32; 2048],
                 temari::rounds::R1Entry { rdx: 0, rcx: 0, rax: 0, r9: 0, rbp: 0 },
-            )
+            )))
         };
         assert_eq!(t.uri, "skd://a/c6", "uri 是首个密钥 URI");
         assert_eq!(t.keys.len(), 2);

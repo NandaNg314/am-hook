@@ -358,7 +358,11 @@ pub async fn check_wrapper(state: Arc<AppState>) {
     };
     match value {
         Ok(v) if v.get("code").and_then(serde_json::Value::as_i64) == Some(0) => {
-            info!("wrapper-lite online · regions {}", regions_summary(&v));
+            let backend = v.pointer("/data/backend").and_then(serde_json::Value::as_str);
+            match backend {
+                Some(b) if !b.is_empty() => info!("wrapper backend ({b}) online · regions {}", regions_summary(&v)),
+                _ => info!("wrapper-lite online · regions {}", regions_summary(&v)),
+            }
         }
         Ok(v) => {
             let msg = v.get("msg").and_then(serde_json::Value::as_str).unwrap_or("unknown error");
