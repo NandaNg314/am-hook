@@ -7,6 +7,7 @@
     "start": "node cloud-service.mjs",
     "start:legacy": "node server.js",
     "check:cloud": "node --check cloud-service.mjs",
+    "test:cloud": "node tests/test_cloud_streaming.mjs",
     "test:auth": "node test-auth.js",
     "test:gofile": "node test-gofile.js",
     "test": "node test-auth.js && node test-gofile.js"

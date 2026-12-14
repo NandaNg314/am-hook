@@ -21,6 +21,20 @@ import dns from 'node:dns';
 import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import {
+  ByteBoundedLruCache,
+  resolveWorkTmpDir,
+  readFileHead,
+  downloadUrlToFileWithDec3,
+  defragAndTagMp4File,
+  allocateExclusivePath,
+  writeTextExclusiveAsync
+} from './utils/mp4Stream.mjs';
+import {
+  planStoredZip,
+  writeStoredZipFile,
+  postMultipartZipStream
+} from './utils/streamZip.mjs';
 
 dns.setDefaultResultOrder('ipv4first');
 
@@ -92,34 +106,27 @@ const EXTRA_T2S = {
 };
 Object.assign(t2sMap, EXTRA_T2S);
 
-// 内存级高清封面缓存 (LRU 上限 200 条，防止整辑下载高频请求超时且避免长跑 OOM)
-const COVER_CACHE_MAX = 200;
-const coverCache = new Map(); // url -> { buf: Uint8Array, expiresAt: number }
+// 内存级高清封面缓存：条数 + 总字节双上限 LRU（默认 <=200 条且总计 <=32MiB，单张 >8MiB 不常驻缓存但当前曲目仍原图无损嵌入）
+const COVER_CACHE_MAX = Math.max(1, parseInt(process.env.COVER_CACHE_MAX_ITEMS || '200', 10));
+const COVER_CACHE_MAX_BYTES = Math.max(1, parseInt(process.env.COVER_CACHE_MAX_MB || '32', 10)) * 1024 * 1024;
+const COVER_CACHE_SINGLE_MAX_BYTES = Math.max(1, parseInt(process.env.COVER_CACHE_SINGLE_MAX_MB || '8', 10)) * 1024 * 1024;
+const coverCache = new ByteBoundedLruCache({
+  maxItems: COVER_CACHE_MAX,
+  maxBytes: COVER_CACHE_MAX_BYTES,
+  maxEntryBytes: COVER_CACHE_SINGLE_MAX_BYTES,
+  ttlMs: 3600000
+});
 function getCachedCover(url, now = Date.now()) {
-  const item = coverCache.get(url);
-  if (!item) return null;
-  if (now > item.expiresAt) {
-    coverCache.delete(url);
-    return null;
-  }
-  coverCache.delete(url);
-  coverCache.set(url, item);
-  return item.buf;
+  return coverCache.get(url, now);
 }
 function setCachedCover(url, buf, now = Date.now()) {
-  if (coverCache.has(url)) coverCache.delete(url);
-  while (coverCache.size >= COVER_CACHE_MAX) {
-    const oldestKey = coverCache.keys().next().value;
-    if (oldestKey === undefined) break;
-    coverCache.delete(oldestKey);
-  }
-  coverCache.set(url, { buf, expiresAt: now + 3600000 });
+  return coverCache.set(url, buf, now);
+}
+function getCoverCacheStats() {
+  return coverCache.stats();
 }
 setInterval(() => {
-  const now = Date.now();
-  for (const [url, item] of coverCache.entries()) {
-    if (now > item.expiresAt) coverCache.delete(url);
-  }
+  coverCache.pruneExpired(Date.now());
 }, 30 * 60 * 1000).unref();
 
 const BATCH_ID_RE = /^[A-Za-z0-9_.-]{4,120}$/;
@@ -480,17 +487,13 @@ function normalizeArtistName(rawArtist, isEn = false) {
 }
 
 /**
- * 封装 ZIP 归档文件
- * 使用 python3 zipfile 进行封装：
- * 1. 强制写入 PKZIP Bit 11 (0x800) UTF-8 标识位，彻底解决 Windows 资源管理器打开含中日韩字符 ZIP 乱码、报损坏或空白的问题
- * 2. 采用 ZIP_STORED (Store 0，无额外压缩计算)，直接流式打包，速度极快
+ * 封装 ZIP 归档文件（纯 Node 流式写入，供 noUpload / TG 本地分卷使用）：
+ * 1. 强制写入 PKZIP Bit 11 (0x0800) UTF-8 标识位，兼容 Windows 资源管理器中文文件名
+ * 2. 采用 ZIP_STORED (Store 0，无额外压缩计算)，超 4GiB 自动切换 ZIP64
+ * 3. 不再拉起 python3 子进程，同时彻底消除 500 首长文件名命令行参数超限 (E2BIG)
  */
 async function packZipFolder(sourceDir, outputZipPath, fileList = null) {
-  const zipScript = path.join(__dirname, 'zip_pack.py');
-  const args = [zipScript, outputZipPath, sourceDir];
-  if (Array.isArray(fileList) && fileList.length) args.push(...fileList);
-  // 大专辑（100+ 曲/多卷）单卷打包可能数分钟，放宽至 600s 防止中途超时残留空 zip
-  await execFileAsync('python3', args, { timeout: 600000 });
+  await writeStoredZipFile(sourceDir, outputZipPath, fileList);
 }
 
 // Gofile 服务器缓存 (缓存 5 分钟)
@@ -565,6 +568,55 @@ async function uploadFileToGofile(filePath, fileName, { folderId, token, timeout
       serverExpiresAt = 0;
       if (attempt === 1) {
         console.warn(`[Gofile] 节点 ${srv} 上传失败(${err.message})，正在重选节点重试...`);
+      }
+    }
+  }
+  throw lastErr;
+}
+
+/**
+ * 零落盘流式 ZIP 直传 Gofile：
+ * 不在磁盘上复制出中间 `.zip` 文件，预扫 CRC-32 算出精确 Content-Length 后直接流式推给 Gofile。
+ * 节点失败时自动清空节点缓存并复用已算好的 plan 重试一次（源文件完好在盘上）。
+ */
+async function uploadZipStreamToGofile(
+  sourceDir,
+  fileList,
+  zipFileName,
+  { folderId, token, timeoutMs = 300000, mimeType = 'application/zip', endpointOverride = null } = {}
+) {
+  const plan = await planStoredZip(sourceDir, fileList);
+  const adaptiveTimeout = Math.min(1800000, Math.max(timeoutMs, 120000 + Math.ceil(plan.totalSize / (512 * 1024)) * 1000));
+
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const srv = endpointOverride ? 'custom' : await getGofileServer();
+    const targetUrl = endpointOverride || `https://${srv}.gofile.io/contents/uploadfile`;
+    try {
+      const upRes = await postMultipartZipStream(targetUrl, plan, {
+        fileName: zipFileName,
+        fields: { folderId, token },
+        mimeType,
+        timeoutMs: adaptiveTimeout
+      });
+      let upData;
+      try {
+        upData = JSON.parse(upRes.text);
+      } catch {
+        throw new Error(`Gofile 返回非 JSON 响应 (HTTP ${upRes.status}): ${String(upRes.text || '').slice(0, 160)}`);
+      }
+      if (!upRes.ok || upData.status !== 'ok') {
+        throw new Error(`Gofile 上传失败: ${upData.status || `HTTP ${upRes.status}`}`);
+      }
+      return { ...(upData.data || {}), zipSize: plan.totalSize, fileCount: plan.fileCount };
+    } catch (err) {
+      lastErr = err;
+      if (!endpointOverride) {
+        cachedServer = null;
+        serverExpiresAt = 0;
+      }
+      if (attempt === 1) {
+        console.warn(`[Gofile] 节点 ${srv} 流式 ZIP 上传失败(${err.message})，正在重选节点重试...`);
       }
     }
   }
@@ -2000,31 +2052,108 @@ async function fetchCencFmp4(m3u8Url, encOut) {
     return buf;
   };
 
-  // 分段并发拉取：HLS 通常有几十到上百个分片，串行拉取会让单曲耗时被逐段 RTT 叠加拖慢。
-  // 这里按分段数自适应并发（上限可配），并保持输出顺序不变。
+  // 有界并发拉取 + 顺序流式落盘：最多同时在内存中缓冲 2 * SEG_CONCURRENCY 个分片，
+  // 彻底去掉 Buffer.concat(parts) 对整首文件的全量内存拼接。
   const SEG_CONCURRENCY = Math.max(1, parseInt(process.env.HLS_SEG_CONCURRENCY || '8', 10));
-  const parts = new Array(segments.length + 1);
-  parts[0] = await fetchRange(initUri, initRange);
+  const MAX_REORDER_WINDOW = SEG_CONCURRENCY * 2;
+  const initBuf = await fetchRange(initUri, initRange);
 
-  let nextIdx = 0;
-  const lane = async () => {
-    while (nextIdx < segments.length) {
-      const i = nextIdx++;
-      const seg = segments[i];
-      // 失败重试一次，避免单个分片抖动导致整首失败
-      try {
-        parts[i + 1] = await fetchRange(seg.uri, seg.range);
-      } catch (e1) {
-        await new Promise((r) => setTimeout(r, 300));
-        parts[i + 1] = await fetchRange(seg.uri, seg.range);
-      }
+  let fh = null;
+  let writePos = 0;
+  const writeFull = async (buf) => {
+    let off = 0;
+    while (off < buf.length) {
+      const { bytesWritten } = await fh.write(buf, off, buf.length - off, writePos);
+      if (bytesWritten <= 0) throw new Error('写入加密 fMP4 失败: 写入字节数为 0');
+      off += bytesWritten;
+      writePos += bytesWritten;
     }
   };
-  const laneCount = Math.min(SEG_CONCURRENCY, segments.length);
-  await Promise.all(Array.from({ length: laneCount }, () => lane()));
+  try {
+    fh = await fs.promises.open(encOut, 'w');
+    await writeFull(initBuf);
 
-  await fs.promises.writeFile(encOut, Buffer.concat(parts));
-  return segments.length;
+    const readyMap = new Map();
+    let nextFetchIdx = 0;
+    let nextWriteIdx = 0;
+    let writeFlushPromise = Promise.resolve();
+    let windowWaiters = [];
+
+    const notifyWindow = () => {
+      const waiters = windowWaiters;
+      windowWaiters = [];
+      for (const fn of waiters) fn();
+    };
+
+    const waitForWindow = (idx) => new Promise((resolve) => {
+      const check = () => {
+        if (idx - nextWriteIdx < MAX_REORDER_WINDOW) {
+          resolve();
+        } else {
+          windowWaiters.push(check);
+        }
+      };
+      check();
+    });
+
+    const flushReady = () => {
+      writeFlushPromise = writeFlushPromise.then(async () => {
+        while (readyMap.has(nextWriteIdx)) {
+          const chunk = readyMap.get(nextWriteIdx);
+          readyMap.delete(nextWriteIdx);
+          nextWriteIdx++;
+          notifyWindow();
+          await writeFull(chunk);
+        }
+      });
+      return writeFlushPromise;
+    };
+
+    let firstErr = null;
+    const lane = async () => {
+      while (!firstErr) {
+        const i = nextFetchIdx++;
+        if (i >= segments.length) break;
+        await waitForWindow(i);
+        if (firstErr) break;
+        const seg = segments[i];
+        let segBuf;
+        try {
+          segBuf = await fetchRange(seg.uri, seg.range);
+        } catch {
+          await new Promise((r) => setTimeout(r, 300));
+          segBuf = await fetchRange(seg.uri, seg.range);
+        }
+        readyMap.set(i, segBuf);
+        await flushReady();
+      }
+    };
+
+    const laneCount = Math.min(SEG_CONCURRENCY, Math.max(1, segments.length));
+    await Promise.all(
+      Array.from({ length: laneCount }, () =>
+        lane().catch((err) => {
+          if (!firstErr) firstErr = err;
+          notifyWindow();
+          throw err;
+        })
+      )
+    );
+    await writeFlushPromise;
+    if (firstErr) throw firstErr;
+    return segments.length;
+  } catch (err) {
+    if (fh) {
+      try { await fh.close(); } catch {}
+      fh = null;
+    }
+    try { await fs.promises.unlink(encOut); } catch {}
+    throw err;
+  } finally {
+    if (fh) {
+      try { await fh.close(); } catch {}
+    }
+  }
 }
 
 /* ==================== 核心转存处理 ==================== */
@@ -2127,13 +2256,12 @@ async function _finalizeBatchSessionCore({
     }
   }
 
-  // Gofile 直传：整包一旦超过 Gofile 单次上传硬上限（实测 >4GB 必断连），先切卷再逐卷上传
+  // Gofile 直传：整包一旦超过 Gofile 单次上传硬上限（实测 >4GB 必断连），先切卷再逐卷零落盘流式直传
   if (!noUpload && sessionTotalBytes > GOFILE_MAX_PART_BYTES) {
     const groups = groupFilesByLimit(sessionFileSizes, GOFILE_MAX_PART_BYTES);
     const baseName = finalZipName.replace(/\.zip$/i, '');
-    console.log(`[Cloud-Transfer] 全辑 ${(sessionTotalBytes / (1024 * 1024)).toFixed(1)}MB 超过 Gofile 单次上传上限，自动切分为 ${groups.length} 卷...`);
+    console.log(`[Cloud-Transfer] 全辑 ${(sessionTotalBytes / (1024 * 1024)).toFixed(1)}MB 超过 Gofile 单次上传上限，自动切分为 ${groups.length} 卷（零落盘流式直传）...`);
 
-    const partPaths = [];
     try {
       let currentFolderId = folderId || null;
       let currentToken = token || null;
@@ -2141,20 +2269,23 @@ async function _finalizeBatchSessionCore({
       const uploadedParts = [];
 
       for (let i = 0; i < groups.length; i++) {
-        const partPath = resolveSafeTmpPath(`${batchId}.part${i + 1}.zip`, { isFileName: true });
-        partPaths.push(partPath);
         const partName = `${baseName} [part ${i + 1}].zip`;
         const partFiles = errorLogName ? [...groups[i], errorLogName] : groups[i];
-        await packZipFolder(sessionDir, partPath, partFiles);
-        const partStat = fs.statSync(partPath);
-        console.log(`[Cloud-Transfer] 📦 分卷 ${i + 1}/${groups.length} 打包完成: ${partName} (${(partStat.size / (1024 * 1024)).toFixed(1)}MB)，正在上传...`);
-        const upData = await uploadFileToGofile(partPath, partName, { folderId: currentFolderId, token: currentToken });
+        console.log(`[Cloud-Transfer] 📦 分卷 ${i + 1}/${groups.length} 开始零落盘流式打包直传: ${partName} (${partFiles.length} 个文件)...`);
+        const upData = await uploadZipStreamToGofile(sessionDir, partFiles, partName, {
+          folderId: currentFolderId,
+          token: currentToken
+        });
         currentFolderId = upData.parentFolder || currentFolderId;
         currentToken = upData.guestToken || currentToken;
         if (upData.downloadPage) downloadPage = upData.downloadPage;
-        uploadedParts.push({ fileName: partName, fileSize: partStat.size, fileId: upData.id || upData.fileId });
-        console.log(`[Cloud-Transfer] ✔ 分卷 ${i + 1}/${groups.length} 上传完成 (${(partStat.size / (1024 * 1024)).toFixed(1)}MB)`);
-        try { fs.rmSync(partPath, { force: true }); } catch {}
+        const partBytes = upData.zipSize || 0;
+        uploadedParts.push({ fileName: partName, fileSize: partBytes, fileId: upData.id || upData.fileId });
+        console.log(`[Cloud-Transfer] ✔ 分卷 ${i + 1}/${groups.length} 上传完成 (${(partBytes / (1024 * 1024)).toFixed(1)}MB)`);
+        // 确认本卷已成功落库 Gofile 后立即释放本卷源文件，边传边降盘占用（errorLogName 留待整批收尾再删）
+        for (const uploadedName of groups[i]) {
+          try { await fs.promises.unlink(path.join(sessionDir, uploadedName)); } catch {}
+        }
       }
 
       downloadPage = downloadPage || (currentFolderId ? `https://gofile.io/d/${currentFolderId}` : null);
@@ -2176,8 +2307,7 @@ async function _finalizeBatchSessionCore({
         elapsedMs: Math.round(tEnd - t0)
       };
     } finally {
-      try { fs.rmSync(sessionDir, { recursive: true, force: true }); } catch {}
-      for (const p of partPaths) { try { fs.rmSync(p, { force: true }); } catch {} }
+      try { await fs.promises.rm(sessionDir, { recursive: true, force: true }); } catch {}
     }
   }
 
@@ -2186,7 +2316,7 @@ async function _finalizeBatchSessionCore({
     // sessionDir 与半截 .zip 会永久残留（cleanupStaleSessions 只清特定前缀）
     try {
       await packZipFolder(sessionDir, zipFilePath);
-      const zipStat = fs.statSync(zipFilePath);
+      const zipStat = await fs.promises.stat(zipFilePath);
       const tEnd = performance.now();
       console.log(`[Cloud-Transfer] 📦 全辑 ZIP 本地就绪: ${finalZipName} (大小: ${(zipStat.size / (1024 * 1024)).toFixed(1)}MB, 耗时: ${((tEnd - t0) / 1000).toFixed(2)}s)`);
       return {
@@ -2203,21 +2333,22 @@ async function _finalizeBatchSessionCore({
         elapsedMs: Math.round(tEnd - t0)
       };
     } catch (err) {
-      try { fs.rmSync(sessionDir, { recursive: true, force: true }); } catch {}
-      try { fs.rmSync(zipFilePath, { force: true }); } catch {}
+      try { await fs.promises.rm(sessionDir, { recursive: true, force: true }); } catch {}
+      try { await fs.promises.rm(zipFilePath, { force: true }); } catch {}
       throw err;
     }
   }
 
   try {
-    await packZipFolder(sessionDir, zipFilePath);
-    const zipStat = fs.statSync(zipFilePath);
-    console.log(`[Cloud-Transfer] 全辑 ZIP 封装完成 (${(zipStat.size / (1024 * 1024)).toFixed(1)}MB, 共 ${files.length} 个文件)，正在直传 Gofile (流式直传，零内存压力)...`);
-
-    const upData = await uploadFileToGofile(zipFilePath, finalZipName, { folderId, token, timeoutMs: 300000 });
+    console.log(`[Cloud-Transfer] 开始零落盘流式 ZIP 直传 Gofile (共 ${files.length} 个文件, 零 .zip 临时盘占用)...`);
+    const upData = await uploadZipStreamToGofile(sessionDir, null, finalZipName, {
+      folderId,
+      token,
+      timeoutMs: 300000
+    });
 
     const tEnd = performance.now();
-    console.log(`[Cloud-Transfer] 🎉 全辑 ZIP 并发转存完成! 总耗时: ${((tEnd - t0) / 1000).toFixed(2)}s, 链接: ${upData.downloadPage}`);
+    console.log(`[Cloud-Transfer] 🎉 全辑 ZIP 并发转存完成 (${((upData.zipSize || 0) / (1024 * 1024)).toFixed(1)}MB)! 总耗时: ${((tEnd - t0) / 1000).toFixed(2)}s, 链接: ${upData.downloadPage}`);
     return {
       downloadPage: upData.downloadPage,
       folderId: upData.parentFolder || folderId,
@@ -2225,15 +2356,14 @@ async function _finalizeBatchSessionCore({
       fileId: upData.fileId,
       fileName: finalZipName,
       isZip: true,
-      fileSize: zipStat.size,
+      fileSize: upData.zipSize || sessionTotalBytes,
       totalFiles: files.length,
       qualityName: chosenFormatName,
       qualityFallback: qualityFallback || undefined,
       elapsedMs: Math.round(tEnd - t0)
     };
   } finally {
-    try { fs.rmSync(sessionDir, { recursive: true, force: true }); } catch {}
-    try { fs.rmSync(zipFilePath, { force: true }); } catch {}
+    try { await fs.promises.rm(sessionDir, { recursive: true, force: true }); } catch {}
   }
 }
 
@@ -2503,21 +2633,25 @@ async function processTransfer(body, { signal } = {}) {
     } catch {}
   }
 
-  // 2. 并行抓取: 音频流、封面图、歌词
+  // 2. 并行抓取: 音频流（直接流式落盘，零整曲进 RAM）、封面图、歌词
   console.log(`[Cloud-Transfer] 开始处理 ${meta.artist || ''} - ${meta.title || adamId} (音质: ${quality})`);
+  const workTmpDir = resolveWorkTmpDir();
+  let tempAudioInputPath = null;
+
+  try {
   const tasks = [];
 
-  // 音频抓取
+  // 音频抓取：全程流式落盘到临时文件，仅从头部 <=512KiB 摘取 Atmos dec3 标志
   let fetchAudio = async () => {
+    const rnd = Math.random().toString(36).slice(2, 8);
     if (webplaybackM3u8) {
       // M4P 单文件 / CENC 老歌回退：webplayback 的 HLS 采用 ISO-23001-7 (CENC) 抽样加密，
       // m3u8 里 EXT-X-KEY 的 base64 只是 KID（密钥编号），并非解密密钥；
       // 必须通过 Widevine CDM 向 wrapper-lite /license 换取真实 Content Key，再用 cenc-tool 解密。
-      const rnd = Math.random().toString(36).slice(2, 8);
-      const encOut = `/tmp/am_wp_${Date.now()}_${rnd}.enc.mp4`; // 重组后的加密 fMP4
-      const decOut = `/tmp/am_wp_${Date.now()}_${rnd}.m4a`;     // cenc-tool 解密后的标准 m4a
+      const encOut = path.join(workTmpDir, `am_wp_${Date.now()}_${rnd}.enc.mp4`); // 重组后的加密 fMP4
+      const decOut = path.join(workTmpDir, `am_wp_${Date.now()}_${rnd}.m4a`);     // cenc-tool 解密后的标准 m4a
       try {
-        // 1. 从 HLS 按 byterange 重组加密 fMP4（含 init moov，ffmpeg -c copy 会丢）
+        // 1. 从 HLS 按 byterange 有界流式重组加密 fMP4（含 init moov，ffmpeg -c copy 会丢）
         await fetchCencFmp4(webplaybackM3u8, encOut);
 
         // 2. Widevine CDM 换取真实 Content Key（python 脚本，约 0.5s）
@@ -2540,6 +2674,8 @@ async function processTransfer(body, { signal } = {}) {
           timeout: 120000,
           maxBuffer: 10 * 1024 * 1024
         });
+        // 加密源已完成使命，立即删除削峰磁盘
+        try { await fs.promises.unlink(encOut); } catch {}
 
         // 4. 兜底校验：三段抽样解码（0s / 50% / 结尾前 2s），确保解密后音频全程可解码，
         //    防止任何残留密文交付（只查开头 1 秒会漏掉中后段的未解密样本）。
@@ -2550,19 +2686,33 @@ async function processTransfer(body, { signal } = {}) {
           throw new Error('此歌曲解密校验失败，暂无法转存');
         }
 
-        return new Uint8Array(await fs.promises.readFile(decOut));
+        // 5. 保留 decOut 路径直传下一步流式解碎片/注入标签，仅读头部 <=512KiB 抽 dec3，不再整首读回 RAM
+        const decStat = await fs.promises.stat(decOut);
+        let srcDec3 = null;
+        try {
+          const head = await readFileHead(decOut);
+          const found = extractDec3Box(head);
+          if (found && found.length) srcDec3 = Buffer.from(found);
+        } catch {}
+        tempAudioInputPath = decOut;
+        return { filePath: decOut, size: decStat.size, srcDec3 };
+      } catch (err) {
+        try { await fs.promises.unlink(decOut); } catch {}
+        throw err;
       } finally {
         try { await fs.promises.unlink(encOut); } catch {}
-        try { await fs.promises.unlink(decOut); } catch {}
       }
     }
-    const aRes = await fetch(targetAudioUrl, { signal: withAbortSignal(300000) });
-    if (!aRes.ok) throw new Error(`获取音频流失败: HTTP ${aRes.status}`);
-    return new Uint8Array(await aRes.arrayBuffer());
+    const rawTmpPath = path.join(workTmpDir, `am_defrag_in_${Date.now()}_${rnd}.m4a`);
+    tempAudioInputPath = rawTmpPath;
+    return downloadUrlToFileWithDec3(targetAudioUrl, rawTmpPath, {
+      signal: withAbortSignal(300000),
+      extractDec3Box
+    });
   };
   // 仅下载歌词模式：跳过音频与封面拉流，避免浪费资源
   if (lyricsOnly) {
-    fetchAudio = async () => new Uint8Array(0);
+    fetchAudio = async () => ({ filePath: null, size: 0, srcDec3: null });
   }
   tasks.push(fetchAudio());
 
@@ -2654,9 +2804,9 @@ async function processTransfer(body, { signal } = {}) {
   };
   tasks.push(fetchLyricsData());
 
-  let [rawAudioBuf, coverBuf, lyricsData] = await Promise.all(tasks);
+  let [rawAudio, coverBuf, lyricsData] = await Promise.all(tasks);
   const tFetch = performance.now();
-  console.log(`[Cloud-Transfer] 资源获取完成 (${((tFetch - t0) / 1000).toFixed(2)}s, 音频大小: ${(rawAudioBuf.length / (1024 * 1024)).toFixed(1)}MB)`);
+  console.log(`[Cloud-Transfer] 资源获取完成 (${((tFetch - t0) / 1000).toFixed(2)}s, 音频大小: ${(rawAudio.size / (1024 * 1024)).toFixed(1)}MB)`);
 
   // ==================== 元数据按用户语言精准分流 (en: 英文标签 / zh: 华语转简中、外语保原名) ====================
   // 拆分多艺人：分隔符本身（, & / feat. ft.）必须一并丢弃，否则会被当成「艺人片段」参与
@@ -2893,7 +3043,7 @@ async function processTransfer(body, { signal } = {}) {
     };
   }
 
-  const taggedMp4Buf = tagMp4(rawAudioBuf, {
+  const mp4Tags = {
     title: meta.title || '',
     artist: meta.artist || '',
     album: meta.album || '',
@@ -2908,32 +3058,42 @@ async function processTransfer(body, { signal } = {}) {
     discNumber: meta.discNumber,
     totalDiscs: meta.totalDiscs,
     cover: coverBuf
-  });
-  const tTag = performance.now();
-  console.log(`[Cloud-Transfer] MP4 标签注入完成 (${((tTag - tFetch) / 1000).toFixed(3)}s, 内嵌歌词: ${embedLyricsText ? '已写入' : '无/跳过'})`);
+  };
 
-  // 3.1 容器解碎片重封装：消除 HLS moof 分片，重建完整 sample tables 与 faststart，标准 Progressive M4A 封装
-  // 彻底解决 Android / 椒盐音乐 / ExoPlayer 等播放器显示 "编码错误" (无法解析 moof 分片) 的问题
-  const finalAudioBuf = await defragMp4Buffer(
-    taggedMp4Buf,
-    // 零拷贝视图，避免为 17MB 音频再复制一份
-    Buffer.from(rawAudioBuf.buffer, rawAudioBuf.byteOffset, rawAudioBuf.byteLength)
-  );
-  const tDefrag = performance.now();
-  console.log(`[Cloud-Transfer] 容器解碎片完成 (${((tDefrag - tTag) / 1000).toFixed(3)}s, 标准 M4A faststart 封装)`);
+  /** 流式解碎片 + 只读头部 moov 三合一修补，直接输出到目标路径（绝不把 mdat 读进 RAM） */
+  const renderFinalAudioToPath = async (destPath) => {
+    const tProc0 = performance.now();
+    const res = await defragAndTagMp4File(rawAudio.filePath, destPath, {
+      srcDec3: rawAudio.srcDec3,
+      tags: mp4Tags,
+      restoreAtmosDec3,
+      stripBitrateBox,
+      tagMp4,
+      validateDefragged,
+      tmpDir: workTmpDir,
+      unlinkInputAfterFfmpeg: true
+    });
+    tempAudioInputPath = null;
+    const tProc1 = performance.now();
+    console.log(`[Cloud-Transfer] 流式解碎片与标签注入完成 (${((tProc1 - tProc0) / 1000).toFixed(3)}s, 大小: ${(res.size / (1024 * 1024)).toFixed(1)}MB, 内嵌歌词: ${embedLyricsText ? '已写入' : '无/跳过'})`);
+    return res;
+  };
 
   // 4. 上传模式判定 (ZIP 打包上传 或 直接文件流上传)
   // 4.1 批处理会话模式 (支持全辑归集为单 .zip 压缩包)
   if (batchId) {
     const sessionDir = safeSessionDir;
-    fs.mkdirSync(sessionDir, { recursive: true });
+    await fs.promises.mkdir(sessionDir, { recursive: true });
 
-    // 音频落盘：必须用排他创建 (wx)，不能用「先 existsSync 再 writeFileSync」。
-    // 批量转存是 3 线程并发，同名单曲（同名不同专辑、feature 版等）会在检查与写入之间的窗口期
-    // 同时通过检查，导致后者静默覆盖前者，歌单里凭空少歌且无任何报错。
-    // 这里改为排他创建后按序号递增重试，保证每一首都能落地且名字唯一。
+    // 音频异步排他占位 (wx) + 流式直写最终目标，彻底消除并发同名覆盖与主线程 writeFileSync 阻塞
     const trackPrefix = meta.trackNumber ? `${String(meta.trackNumber).padStart(2, '0')}. ` : '';
-    const written = writeFileExclusive(sessionDir, standardM4aName, finalAudioBuf, trackPrefix);
+    const written = await allocateExclusivePath(sessionDir, standardM4aName, trackPrefix);
+    try {
+      await renderFinalAudioToPath(written.filePath);
+    } catch (writeErr) {
+      try { await fs.promises.unlink(written.filePath); } catch {}
+      throw writeErr;
+    }
     const finalM4aName = written.fileName;
     // 歌词文件与音频严格同名（仅扩展名不同）：
     // 批量歌单里经常出现同名曲目（伴奏版/Live 版/重录版），只靠「艺人 - 歌名」
@@ -2944,48 +3104,19 @@ async function processTransfer(body, { signal } = {}) {
     if (written.collisionSeq > 0) {
       // 序号前缀拼接后仍可能重名（如曲目号相同），歌词名也走一次唯一化
       if (finalLyricsName) {
-        // 用音频最终名的词干（已含唯一化序号）来构造歌词名，保证与音频配对
         const audioExt = path.extname(finalM4aName);
         const audioStem = finalM4aName.slice(0, finalM4aName.length - audioExt.length);
         const lyrExt = path.extname(finalLyricsName);
-        // 直接沿用音频词干；真正的排他创建与去重交给 writeTextExclusive（原子），
-        // 这里再用 existsSync 预判只会在并发下产生与音频不对应的歌词名。
         finalLyricsName = `${audioStem}${lyrExt}`;
       }
       console.log(`[Cloud-Transfer] ⚠️ 检测到同名曲目，已自动重命名避免覆盖: ${finalM4aName}`);
     }
 
-    // 歌词等附属文件同样用排他创建（wx）落盘：existsSync 判重与写入之间存在并发窗口，
-    // 批量转存 3 线程同时写同名歌词时会互相覆盖；候选耗尽必须抛错，不能静默放弃。
-    const writeTextExclusive = (baseName, content, label) => {
-      const ext = path.extname(baseName);
-      const stem = baseName.slice(0, baseName.length - ext.length);
-      const extraPrefix = (trackPrefix && !stem.startsWith(trackPrefix)) ? trackPrefix : '';
-      const candidates = function* () {
-        // 音频已唯一化时 baseName 自带配对前缀，优先保证与音频同名
-        yield baseName;
-        for (let n = 2; n <= 999; n++) yield `${extraPrefix}${stem} (${n})${ext}`;
-      };
-      for (const cand of candidates()) {
-        try {
-          const fd = fs.openSync(path.join(sessionDir, cand), 'wx');
-          try { fs.writeFileSync(fd, content, 'utf8'); } finally { fs.closeSync(fd); }
-          console.log(`[Cloud-Transfer] ${label}: ${cand} 到 session: ${batchId}`);
-          return cand;
-        } catch (err) {
-          if (err.code === 'EEXIST') continue;
-          throw err;
-        }
-      }
-      throw new Error(`无法为歌词文件 ${baseName} 分配唯一名称（同名过多）`);
-    };
-
     if (finalLyricsName && lyricsContent) {
-      writeTextExclusive(finalLyricsName, lyricsContent, '缓存歌词');
+      const saved = await writeTextExclusiveAsync(sessionDir, finalLyricsName, lyricsContent, trackPrefix);
+      console.log(`[Cloud-Transfer] 缓存歌词: ${saved.fileName} 到 session: ${batchId}`);
     }
     for (const extra of extraLyrics) {
-      // 附加格式（如同时要 .lrc + .ttml）与音频同名，仅扩展名不同，
-      // 这样解压后一眼能看出这首歌的音频和歌词是一套
       let extraName;
       if (finalM4aName) {
         const audioExt = path.extname(finalM4aName);
@@ -2994,7 +3125,8 @@ async function processTransfer(body, { signal } = {}) {
       } else {
         extraName = `${trackPrefix}${extra.filename}`;
       }
-      writeTextExclusive(extraName, extra.content, '缓存歌词(附加)');
+      const savedExtra = await writeTextExclusiveAsync(sessionDir, extraName, extra.content, trackPrefix);
+      console.log(`[Cloud-Transfer] 缓存歌词(附加): ${savedExtra.fileName} 到 session: ${batchId}`);
     }
 
     // 若非最后一首曲目，缓存后快速返回，不浪费上传时间
@@ -3019,7 +3151,7 @@ async function processTransfer(body, { signal } = {}) {
       zipTemplate,
       meta,
       quality,
-      totalFilesHint: fs.readdirSync(sessionDir).length,
+      totalFilesHint: (await fs.promises.readdir(sessionDir)).length,
       failedTracks,
       noUpload,
       splitMaxMB: Number(body.splitMaxMB || 0),
@@ -3034,33 +3166,37 @@ async function processTransfer(body, { signal } = {}) {
 
   // 4.2 单曲压缩模式 (可选将单曲与对应歌词打包为单个 .zip 上传)
   if (zip) {
-    const singleDir = `/tmp/am_single_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    fs.mkdirSync(singleDir, { recursive: true });
-    fs.writeFileSync(path.join(singleDir, standardM4aName), finalAudioBuf);
+    const singleDir = path.join(workTmpDir, `am_single_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
+    await fs.promises.mkdir(singleDir, { recursive: true });
+    try {
+      await renderFinalAudioToPath(path.join(singleDir, standardM4aName));
 
-    if (lyricsFilename && lyricsContent) {
-      fs.writeFileSync(path.join(singleDir, lyricsFilename), lyricsContent, 'utf8');
-    }
-    for (const extra of extraLyrics) {
-      if (extra.filename === lyricsFilename) continue;
-      fs.writeFileSync(path.join(singleDir, extra.filename), extra.content, 'utf8');
+      if (lyricsFilename && lyricsContent) {
+        await fs.promises.writeFile(path.join(singleDir, lyricsFilename), lyricsContent, 'utf8');
+      }
+      for (const extra of extraLyrics) {
+        if (extra.filename === lyricsFilename) continue;
+        await fs.promises.writeFile(path.join(singleDir, extra.filename), extra.content, 'utf8');
+      }
+    } catch (prepErr) {
+      try { await fs.promises.rm(singleDir, { recursive: true, force: true }); } catch {}
+      throw prepErr;
     }
 
     const rawSingleZip = `${renderZipTemplate(zipTemplate, meta, quality, 1)}.zip`;
     const finalZipName = sanitizeFilename(isEn ? rawSingleZip : toSimplifiedChinese(rawSingleZip));
-    const zipFilePath = `${singleDir}.zip`;
-    try {
-      await packZipFolder(singleDir, zipFilePath);
-    } catch (err) {
-      // 打包失败/超时：单曲临时目录与半截 zip 立即清理，避免残留
-      try { fs.rmSync(singleDir, { recursive: true, force: true }); } catch {}
-      try { fs.rmSync(zipFilePath, { force: true }); } catch {}
-      throw err;
-    }
 
     if (noUpload) {
-      try { fs.rmSync(singleDir, { recursive: true, force: true }); } catch {}
-      const zipStat = fs.statSync(zipFilePath);
+      const zipFilePath = `${singleDir}.zip`;
+      try {
+        await packZipFolder(singleDir, zipFilePath);
+      } catch (err) {
+        try { await fs.promises.rm(singleDir, { recursive: true, force: true }); } catch {}
+        try { await fs.promises.rm(zipFilePath, { force: true }); } catch {}
+        throw err;
+      }
+      try { await fs.promises.rm(singleDir, { recursive: true, force: true }); } catch {}
+      const zipStat = await fs.promises.stat(zipFilePath);
       const tEnd = performance.now();
       console.log(`[Cloud-Transfer] 📦 单曲 ZIP 本地就绪: ${finalZipName} (大小: ${(zipStat.size / (1024 * 1024)).toFixed(1)}MB, 耗时: ${((tEnd - t0) / 1000).toFixed(2)}s)`);
       return {
@@ -3079,10 +3215,15 @@ async function processTransfer(body, { signal } = {}) {
         elapsedMs: Math.round(tEnd - t0)
       };
     }
+
     try {
-      const upData = await uploadFileToGofile(zipFilePath, finalZipName, { folderId, token, timeoutMs: 180000 });
+      const upData = await uploadZipStreamToGofile(singleDir, null, finalZipName, {
+        folderId,
+        token,
+        timeoutMs: 180000
+      });
       const tEnd = performance.now();
-      console.log(`[Cloud-Transfer] 🎉 单曲 ZIP 转存完成! 总耗时: ${((tEnd - t0) / 1000).toFixed(2)}s, 链接: ${upData.downloadPage}`);
+      console.log(`[Cloud-Transfer] 🎉 单曲 ZIP 零落盘转存完成! 总耗时: ${((tEnd - t0) / 1000).toFixed(2)}s, 链接: ${upData.downloadPage}`);
       return {
         downloadPage: upData.downloadPage,
         folderId: upData.parentFolder || folderId,
@@ -3095,26 +3236,25 @@ async function processTransfer(body, { signal } = {}) {
         elapsedMs: Math.round(tEnd - t0)
       };
     } finally {
-      try { fs.rmSync(singleDir, { recursive: true, force: true }); } catch {}
-      try { fs.rmSync(zipFilePath, { force: true }); } catch {}
+      try { await fs.promises.rm(singleDir, { recursive: true, force: true }); } catch {}
     }
   }
 
   // 4.2.5 本地处理模式 (免上传至 Gofile，供 Telegram Bot 或内网其他服务直接取用)
   if (noUpload) {
-    const targetDir = safeOutputDir || path.join('/tmp', `am_tg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
-    fs.mkdirSync(targetDir, { recursive: true });
+    const targetDir = safeOutputDir || path.join(workTmpDir, `am_tg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
+    await fs.promises.mkdir(targetDir, { recursive: true });
     const audioFilePath = path.join(targetDir, standardM4aName);
-    fs.writeFileSync(audioFilePath, finalAudioBuf);
+    const audioOut = await renderFinalAudioToPath(audioFilePath);
 
     let lrcFilePath = null;
     if (lyricsFilename && lyricsContent) {
       lrcFilePath = path.join(targetDir, lyricsFilename);
-      fs.writeFileSync(lrcFilePath, lyricsContent, 'utf8');
+      await fs.promises.writeFile(lrcFilePath, lyricsContent, 'utf8');
     }
     for (const extra of extraLyrics) {
       if (extra.filename === lyricsFilename) continue;
-      fs.writeFileSync(path.join(targetDir, extra.filename), extra.content, 'utf8');
+      await fs.promises.writeFile(path.join(targetDir, extra.filename), extra.content, 'utf8');
     }
 
     let thumbFilePath = null;
@@ -3122,7 +3262,7 @@ async function processTransfer(body, { signal } = {}) {
       const coverRawPath = path.join(targetDir, 'cover_raw.jpg');
       thumbFilePath = path.join(targetDir, 'thumb.jpg');
       try {
-        fs.writeFileSync(coverRawPath, coverBuf);
+        await fs.promises.writeFile(coverRawPath, coverBuf);
         // 使用 ffmpeg 压缩为标准 320x320 JPEG 缩略图 (Telegram Bot 官方规范：JPEG, <=320x320, <=200KB)
         await execFileAsync('ffmpeg', [
           '-y',
@@ -3136,12 +3276,12 @@ async function processTransfer(body, { signal } = {}) {
         console.warn('[Cloud-Transfer] 生成封面缩略图失败:', thumbErr.message);
         thumbFilePath = null;
       } finally {
-        try { fs.rmSync(coverRawPath, { force: true }); } catch {}
+        try { await fs.promises.rm(coverRawPath, { force: true }); } catch {}
       }
     }
 
     const tEnd = performance.now();
-    console.log(`[Cloud-Transfer] 🎧 本地就绪: ${standardM4aName} (大小: ${(finalAudioBuf.length / (1024 * 1024)).toFixed(1)}MB, 缩略图: ${thumbFilePath ? '就绪' : '无'}, 耗时: ${((tEnd - t0) / 1000).toFixed(2)}s)`);
+    console.log(`[Cloud-Transfer] 🎧 本地就绪: ${standardM4aName} (大小: ${(audioOut.size / (1024 * 1024)).toFixed(1)}MB, 缩略图: ${thumbFilePath ? '就绪' : '无'}, 耗时: ${((tEnd - t0) / 1000).toFixed(2)}s)`);
 
     return {
       local: true,
@@ -3151,7 +3291,7 @@ async function processTransfer(body, { signal } = {}) {
       fileName: standardM4aName,
       lyricsFileName: lyricsFilename,
       extraLyricsFiles: extraLyrics.map((f) => ({ filename: f.filename, mime: f.mime })),
-      fileSize: finalAudioBuf.length,
+      fileSize: audioOut.size,
       artist: meta.artist || '',
       title: meta.title || '',
       album: meta.album || '',
@@ -3165,14 +3305,14 @@ async function processTransfer(body, { signal } = {}) {
   }
 
   // 4.3 常规单文件上传至 Gofile (统一经 uploadFileToGofile 享受节点失效自动重选与非 JSON 防护)
-  const tmpUploadDir = `/tmp/am_up_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-  fs.mkdirSync(tmpUploadDir, { recursive: true });
+  const tmpUploadDir = path.join(workTmpDir, `am_up_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
+  await fs.promises.mkdir(tmpUploadDir, { recursive: true });
   let resultData = {};
   let currentParentFolder = folderId;
   let currentGuestToken = token;
   try {
     const audioPath = path.join(tmpUploadDir, standardM4aName);
-    fs.writeFileSync(audioPath, finalAudioBuf);
+    await renderFinalAudioToPath(audioPath);
     resultData = await uploadFileToGofile(audioPath, standardM4aName, {
       folderId,
       token,
@@ -3186,7 +3326,7 @@ async function processTransfer(body, { signal } = {}) {
     if (lyricsFilename && lyricsContent) {
       try {
         const lrcPath = path.join(tmpUploadDir, lyricsFilename);
-        fs.writeFileSync(lrcPath, lyricsContent, 'utf8');
+        await fs.promises.writeFile(lrcPath, lyricsContent, 'utf8');
         await uploadFileToGofile(lrcPath, lyricsFilename, {
           folderId: currentParentFolder,
           token: currentGuestToken,
@@ -3202,7 +3342,7 @@ async function processTransfer(body, { signal } = {}) {
       if (extra.filename === lyricsFilename) continue;
       try {
         const extraPath = path.join(tmpUploadDir, extra.filename);
-        fs.writeFileSync(extraPath, extra.content, 'utf8');
+        await fs.promises.writeFile(extraPath, extra.content, 'utf8');
         await uploadFileToGofile(extraPath, extra.filename, {
           folderId: currentParentFolder,
           token: currentGuestToken,
@@ -3215,7 +3355,7 @@ async function processTransfer(body, { signal } = {}) {
       }
     }
   } finally {
-    try { fs.rmSync(tmpUploadDir, { recursive: true, force: true }); } catch {}
+    try { await fs.promises.rm(tmpUploadDir, { recursive: true, force: true }); } catch {}
   }
 
   const tEnd = performance.now();
@@ -3231,6 +3371,11 @@ async function processTransfer(body, { signal } = {}) {
     qualityFallback: qualityFallback || undefined,
     elapsedMs: Math.round(tEnd - t0)
   };
+  } finally {
+    if (tempAudioInputPath) {
+      try { await fs.promises.unlink(tempAudioInputPath); } catch {}
+    }
+  }
 }
 
 /* ==================== 全局顺序排队调度器 (Global Sequential FIFO Queue) ==================== */
@@ -4303,7 +4448,16 @@ export {
   server,
   tagMp4,
   defragMp4Buffer,
+  defragAndTagMp4File,
+  restoreAtmosDec3,
+  extractDec3Box,
+  validateDefragged,
   stripBitrateBox,
+  getCachedCover,
+  setCachedCover,
+  getCoverCacheStats,
+  packZipFolder,
+  uploadZipStreamToGofile,
   sanitizeFilename,
   renderNameTemplate,
   renderZipTemplate,
