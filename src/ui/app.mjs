@@ -337,8 +337,15 @@ let statusExpanded = false;
 
 const statusBox = $('nav-status');
 const statusHead = statusBox.querySelector('.wrapper-status-head');
+const statusName = statusBox.querySelector('.wrapper-status-name');
 const statusState = statusBox.querySelector('.wrapper-status-state');
 const statusList = statusBox.querySelector('.wrapper-status-regions');
+
+function formatBackendLabel(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return 'wrapper-lite';
+  return s.toLowerCase() === 'hiro' ? 'Hiro' : s;
+}
 
 const statusRegionNames = new Map();
 /** 按界面语言显示的地区名（Intl.DisplayNames），取不到时为地区代码 */
@@ -359,9 +366,11 @@ function renderStatus() {
   statusBox.classList.toggle('bad', !!wrapperStatus && !ok);
 
   // 有地区时上行显示地区数（在线由绿点表示），否则显示状态文字
+  const backendLabel = wrapperStatus?.backend || AmI18n.backendName || 'Hiro';
+  if (statusName) statusName.textContent = backendLabel;
   const count = t(regions.length === 1 ? 'status.region' : 'status.regions', { count: regions.length });
   statusState.textContent = !wrapperStatus ? t('status.checking') : !ok ? t('status.down') : regions.length ? count : t('status.online');
-  statusHead.title = regions.length ? `wrapper-lite · ${t('status.online')} · ${count}` : `wrapper-lite · ${statusState.textContent}`;
+  statusHead.title = regions.length ? `${backendLabel} · ${t('status.online')} · ${count}` : `${backendLabel} · ${statusState.textContent}`;
 
   const current = AmI18n.storefront;
   const ordered = regions.includes(current) ? [current, ...regions.filter((cc) => cc !== current)] : regions;
@@ -439,7 +448,9 @@ function loadStatus() {
       const res = await fetch('/status');
       const data = await res.json();
       if (!res.ok || data.code !== 0) throw new Error();
-      wrapperStatus = { ok: true, regions: (data.regions || []).map(String) };
+      const backend = formatBackendLabel(data.backend);
+      wrapperStatus = { ok: true, regions: (data.regions || []).map(String), backend };
+      AmI18n.setBackendName?.(backend);
       AmI18n.setRegions(wrapperStatus.regions);
     } catch {
       // 暂时连不上时保留上次的地区

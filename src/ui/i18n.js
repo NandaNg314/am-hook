@@ -65,9 +65,9 @@
       'lang.title': 'Switch to English',
 
       'settings.storefront': '主地区',
-      'settings.storefrontHint': '用于搜索等功能。选择 wrapper-lite 账号所在地区可获得最佳体验。',
-      'settings.best': 'wrapper-lite 地区 · 最佳体验',
-      'settings.outside': '非 wrapper-lite 地区：可以搜索与浏览，部分内容可能无法播放。',
+      'settings.storefrontHint': '用于搜索等功能。选择解析账号所在地区可获得最佳体验。',
+      'settings.best': '解析账号地区 · 最佳体验',
+      'settings.outside': '非解析账号地区：可以搜索与浏览，部分内容可能无法播放。',
       'settings.selected': '当前选择',
       'settings.favorites': '收藏的地区',
       'settings.favorite': '收藏“{name}”',
@@ -485,7 +485,7 @@
       'rc.title': '区域检测：{name}',
       'rc.intro': '逐个地区查询这张专辑能否播放：同一张专辑可能只在部分地区上架、只上架部分曲目，或在某些地区以另一个 ID 的版本发行。点地区可打开该地区的专辑页。',
       'rc.noStorefronts': '无法获取地区列表',
-      'rc.wrapper': 'wrapper-lite 账号地区：',
+      'rc.wrapper': '解析账号地区：',
       'rc.short.full': '完整',
       'rc.short.edition': '其他版本 {n}',
       'rc.short.pre': '预售',
@@ -514,7 +514,7 @@
       'rc.stoppedAt': '已停止，检测了 {done}/{total} 个地区',
       'rc.partialHere': '本地区可播放 {n}/{total} 首。',
       'rc.all': '所有地区（{n} 个）',
-      'rc.allHint': '默认只查 wrapper-lite 账号地区、当前页面地区、主地区与收藏地区；勾选后查全部地区（逐个请求，约需一两分钟）',
+      'rc.allHint': '默认只查解析账号地区、当前页面地区、主地区与收藏地区；勾选后查全部地区（逐个请求，约需一两分钟）',
       'rc.scope': '将检测 {n} 个地区：{list}',
       'rc.scopeAll': '将逐个检测全部 {n} 个地区',
       'rc.limited': '本服务器限制了你的请求频率，已停止（{n} 个地区未检测），约 {s} 秒后可重新检测',
@@ -570,9 +570,9 @@
       'lang.title': '切换到中文',
 
       'settings.storefront': 'Primary storefront',
-      'settings.storefrontHint': 'Used for search and more. Storefronts of the wrapper-lite account give the best experience.',
-      'settings.best': 'wrapper-lite storefronts · best experience',
-      'settings.outside': 'Not a wrapper-lite storefront: search and browsing work, some content may not play.',
+      'settings.storefrontHint': 'Used for search and more. Storefronts of the active decrypt account give the best experience.',
+      'settings.best': 'Decrypt account storefronts · best experience',
+      'settings.outside': 'Outside decrypt account storefronts: search and browsing work, some content may not play.',
       'settings.selected': 'Selected',
       'settings.favorites': 'Favorites',
       'settings.favorite': 'Add “{name}” to favorites',
@@ -990,7 +990,7 @@
       'rc.title': 'Regions: {name}',
       'rc.intro': 'Looks the album up in every storefront: it may be on sale in only some of them, with only some tracks, or as a release with a different ID. Click a region to open the album there.',
       'rc.noStorefronts': 'Could not load the storefront list',
-      'rc.wrapper': 'wrapper-lite account regions:',
+      'rc.wrapper': 'Decrypt account regions:',
       'rc.short.full': 'full',
       'rc.short.edition': 'other release {n}',
       'rc.short.pre': 'pre-release',
@@ -1019,7 +1019,7 @@
       'rc.stoppedAt': 'Stopped after {done}/{total} regions',
       'rc.partialHere': '{n} of {total} tracks are playable in this region.',
       'rc.all': 'All regions ({n})',
-      'rc.allHint': 'By default only your wrapper-lite account regions, this page\'s region, your primary region and favorites are checked; tick this to check every region (one request at a time, a minute or two)',
+      'rc.allHint': 'By default only your decrypt account regions, this page\'s region, your primary region and favorites are checked; tick this to check every region (one request at a time, a minute or two)',
       'rc.scope': 'Will check {n} regions: {list}',
       'rc.scopeAll': 'Will check all {n} regions, one at a time',
       'rc.limited': 'This server is rate-limiting your requests; stopped with {n} regions unchecked. Try again in about {s} s',
@@ -1164,7 +1164,13 @@
   const currentStorefront = () => savedStorefront() || regions[0] || 'us';
   const emitSettings = (kind, cc) => settingsListeners.forEach((fn) => fn({ kind, cc }));
 
-  /** wrapper-lite 账号所在地区；没有选择过主地区时主地区随之变化 */
+  let backendName = 'Hiro';
+  function setBackendName(name) {
+    const clean = String(name || '').trim();
+    if (clean) backendName = clean;
+  }
+
+  /** 解析账号所在地区；没有选择过主地区时主地区随之变化 */
   function setRegions(list) {
     const before = currentStorefront();
     regions = [...new Set((list || []).map((cc) => String(cc).toLowerCase()).filter((cc) => /^[a-z]{2}$/.test(cc)))];
@@ -1253,6 +1259,8 @@
     onChange: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
     get lang() { return lang; },
     storefronts,
+    setBackendName,
+    get backendName() { return backendName; },
     setRegions,
     get regions() { return regions.slice(); },
     get storefront() { return currentStorefront(); },

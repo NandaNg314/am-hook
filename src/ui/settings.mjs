@@ -160,7 +160,7 @@ export function mountSettings({ picker, scrim }) {
     const favorites = AmI18n.favorites.filter((code) => !regions.includes(code));
     const outsideNote = () => el('p', 'picker-note', t('settings.outside'));
     const parts = [];
-    if (regions.length) parts.push(group(t('settings.best'), regions.map((code) => storefrontOption(code, { badge: 'wrapper-lite' }))));
+    if (regions.length) parts.push(group(t('settings.best'), regions.map((code) => storefrontOption(code, { badge: AmI18n.backendName || 'Hiro' }))));
     if (favorites.length) {
       const favGroup = group(t('settings.favorites'), favorites.map((code) => storefrontOption(code, { star: true })));
       if (regions.length && favorites.includes(cc)) favGroup.append(outsideNote());

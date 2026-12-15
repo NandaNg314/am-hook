@@ -406,6 +406,11 @@ pub async fn status_handler(State(state): State<Arc<AppState>>) -> Response<Body
                         .pointer("/data/regions")
                         .cloned()
                         .unwrap_or_else(|| json!([]));
+                    if let Some(backend) = value.pointer("/data/backend").and_then(serde_json::Value::as_str) {
+                        if !backend.trim().is_empty() {
+                            body["backend"] = json!(backend.trim());
+                        }
+                    }
                 }
             }
         }
