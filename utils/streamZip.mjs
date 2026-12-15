@@ -299,7 +299,8 @@ export function postMultipartZipStream(urlStr, plan, {
   fileName,
   fields = {},
   mimeType = 'application/zip',
-  timeoutMs = 300000
+  timeoutMs = 300000,
+  maxResponseBytes = 2 * 1024 * 1024
 } = {}) {
   const boundary = `----AmHookZipBoundary${crypto.randomBytes(12).toString('hex')}`;
   const prefixParts = [];
@@ -328,14 +329,25 @@ export function postMultipartZipStream(urlStr, plan, {
   return new Promise((resolve, reject) => {
     let settled = false;
     let zipStream = null;
+    let timer = null;
     const finish = (err, res) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
+      // Stop producing ZIP bytes as soon as the exchange is settled. On a
+      // successful normal response the request already ended; on an early
+      // error response (e.g. 413) this prevents background streaming / leaks.
+      if (zipStream) {
+        try { zipStream.destroy(); } catch {}
+        zipStream = null;
+      }
       if (err) {
-        if (zipStream) zipStream.destroy();
+        try { req.destroy(); } catch {}
         reject(err);
       } else {
+        if (!req.destroyed && !req.writableEnded) {
+          try { req.destroy(); } catch {}
+        }
         resolve(res);
       }
     };
@@ -351,8 +363,21 @@ export function postMultipartZipStream(urlStr, plan, {
       },
       (res) => {
         const chunks = [];
-        res.on('data', (c) => chunks.push(c));
+        let responseBytes = 0;
+        res.on('data', (c) => {
+          if (settled) return;
+          responseBytes += c.length;
+          if (responseBytes > maxResponseBytes) {
+            finish(new Error(`流式 ZIP 上传响应体过大 (>${maxResponseBytes} bytes)`));
+            res.destroy();
+            return;
+          }
+          chunks.push(c);
+        });
         res.on('error', (err) => finish(err));
+        res.on('close', () => {
+          if (!settled && !res.complete) finish(new Error('流式 ZIP 上传响应中断'));
+        });
         res.on('end', () => {
           const text = Buffer.concat(chunks).toString('utf8');
           finish(null, { status: res.statusCode || 0, ok: res.statusCode >= 200 && res.statusCode < 300, text });
@@ -360,9 +385,8 @@ export function postMultipartZipStream(urlStr, plan, {
       }
     );
 
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       const err = new Error(`流式 ZIP 上传超时 (${Math.round(timeoutMs / 1000)}s)`);
-      req.destroy(err);
       finish(err);
     }, timeoutMs);
 
@@ -372,6 +396,10 @@ export function postMultipartZipStream(urlStr, plan, {
     (async () => {
       try {
         await new Promise((r, j) => {
+          if (settled) {
+            j(new Error('upload settled'));
+            return;
+          }
           if (req.write(prefixBuf)) {
             r();
             return;
@@ -387,11 +415,13 @@ export function postMultipartZipStream(urlStr, plan, {
           req.once('drain', onDrain);
           req.once('error', onErr);
         });
+        if (settled) return;
         zipStream = createStoredZipStream(plan);
         await pipeline(zipStream, req, { end: false });
+        zipStream = null;
+        if (settled) return;
         req.end(suffixBuf);
       } catch (err) {
-        req.destroy(err);
         finish(err);
       }
     })();

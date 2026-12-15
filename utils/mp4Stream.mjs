@@ -55,7 +55,7 @@ export class ByteBoundedLruCache {
   get(key, now = Date.now()) {
     const item = this.map.get(key);
     if (!item) return null;
-    if (now > item.expiresAt) {
+    if (now >= item.expiresAt) {
       this._deleteEntry(key, item);
       return null;
     }
@@ -89,7 +89,7 @@ export class ByteBoundedLruCache {
   pruneExpired(now = Date.now()) {
     let removed = 0;
     for (const [key, item] of this.map.entries()) {
-      if (now > item.expiresAt) {
+      if (now >= item.expiresAt) {
         this._deleteEntry(key, item);
         removed++;
       }
@@ -390,10 +390,14 @@ export async function defragAndTagMp4File(
     unlinkInputAfterFfmpeg = false
   }
 ) {
-  const rnd = Math.random().toString(36).slice(2, 8);
-  const tmpDefrag = path.join(tmpDir, `am_defrag_out_${Date.now()}_${rnd}.m4a`);
-
+  // Private per-call scratch directory (0700, unpredictable): eliminates the
+  // classic predictable-/tmp-name symlink attack and guarantees cleanup even
+  // when ffmpeg or the write path fails midway.
+  let tmpWorkDir = null;
   try {
+    tmpWorkDir = await fs.promises.mkdtemp(path.join(tmpDir, 'am_defrag_out_'));
+    const tmpDefrag = path.join(tmpWorkDir, 'defrag.m4a');
+
     // 1. 先做纯音频解碎片重封装，生成标准 Progressive +faststart MP4（moov 位于最前）
     await execFileAsync(
       ffmpegPath,
@@ -510,7 +514,9 @@ export async function defragAndTagMp4File(
     if (err.message && err.message.startsWith('解碎片产物结构异常')) throw err;
     throw new Error(`音频容器解碎片失败: ${err.message}`);
   } finally {
-    try { await fs.promises.unlink(tmpDefrag); } catch {}
+    if (tmpWorkDir) {
+      try { await fs.promises.rm(tmpWorkDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); } catch {}
+    }
   }
 }
 

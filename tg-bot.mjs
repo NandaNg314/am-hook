@@ -246,8 +246,10 @@ class JsonDb {
     }
     if (!this._dirty) return;
     try {
+      // Compact JSON: avoids the large pretty-print string allocation (2x+ peak
+      // memory on every debounced save) while remaining fully compatible with load().
       const tmp = `${this.filePath}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), 'utf8');
+      fs.writeFileSync(tmp, JSON.stringify(this.data), 'utf8');
       fs.renameSync(tmp, this.filePath);
       this._dirty = false;
     } catch (e) {

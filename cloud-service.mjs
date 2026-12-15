@@ -2030,17 +2030,56 @@ async function fetchCencFmp4(m3u8Url, encOut) {
   }
   if (!initUri || !initRange) throw new Error('HLS 缺少 EXT-X-MAP 初始化段');
 
-  const fetchRange = async (uri, range) => {
-    const full = uri.startsWith('http') ? uri : base + uri;
-    const headers = { 'User-Agent': 'Mozilla/5.0' };
-    if (range) headers.Range = `bytes=${range.offset}-${range.offset + range.length - 1}`;
-    const res = await fetch(full, { headers, signal: AbortSignal.timeout(60000) });
-    if (!res.ok && res.status !== 206) throw new Error(`拉取分片失败: HTTP ${res.status}`);
-    const buf = Buffer.from(await res.arrayBuffer());
-    // 服务端忽略 Range 时会返回整个文件，按需截取；若发生截断则报错触发重试
+  const readResponseRange = async (res, range) => {
+    const body = res.body;
+    if (!body) throw new Error('分片响应体为空');
+    const reader = body.getReader();
+    // 206 already returns only [offset, offset+length); a Range-ignored 200
+    // returns the whole file, so we stream-skip the prefix and cancel as soon
+    // as the requested window is complete (no full-file buffering in RAM).
+    const status200 = res.status === 200;
+    const skipBytes = range && status200 ? range.offset : 0;
+    const readLimit = range ? skipBytes + range.length : null;
+    const chunks = [];
+    let kept = 0;
+    let received = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || !value.byteLength) continue;
+        let chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+        const chunkStart = received;
+        received += chunk.byteLength;
+        if (readLimit === null || chunkStart < readLimit) {
+          if (readLimit !== null && chunkStart + chunk.byteLength > readLimit) {
+            chunk = chunk.subarray(0, readLimit - chunkStart);
+          }
+          if (skipBytes > 0) {
+            const endInChunk = chunkStart + chunk.byteLength;
+            if (endInChunk > skipBytes) {
+              const startInChunk = Math.max(0, skipBytes - chunkStart);
+              const piece = chunk.subarray(startInChunk);
+              chunks.push(piece);
+              kept += piece.byteLength;
+            }
+          } else {
+            chunks.push(chunk);
+            kept += chunk.byteLength;
+          }
+        }
+        if (readLimit !== null && received >= readLimit) {
+          try { await reader.cancel(); } catch {}
+          break;
+        }
+      }
+    } finally {
+      try { reader.releaseLock(); } catch {}
+    }
+    const buf = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, kept);
     if (range) {
-      if (res.status === 200 && buf.length >= range.offset + range.length) {
-        return buf.subarray(range.offset, range.offset + range.length);
+      if (status200 && received < range.offset + range.length) {
+        throw new Error(`分片长度不足: got ${Math.max(0, received - range.offset)}, expected ${range.length}`);
       }
       if (buf.length < range.length) {
         throw new Error(`分片长度不足: got ${buf.length}, expected ${range.length}`);
@@ -2050,6 +2089,15 @@ async function fetchCencFmp4(m3u8Url, encOut) {
       }
     }
     return buf;
+  };
+
+  const fetchRange = async (uri, range) => {
+    const full = uri.startsWith('http') ? uri : base + uri;
+    const headers = { 'User-Agent': 'Mozilla/5.0' };
+    if (range) headers.Range = `bytes=${range.offset}-${range.offset + range.length - 1}`;
+    const res = await fetch(full, { headers, signal: AbortSignal.timeout(60000) });
+    if (!res.ok && res.status !== 206) throw new Error(`拉取分片失败: HTTP ${res.status}`);
+    return readResponseRange(res, range);
   };
 
   // 有界并发拉取 + 顺序流式落盘：最多同时在内存中缓冲 2 * SEG_CONCURRENCY 个分片，
@@ -2637,19 +2685,24 @@ async function processTransfer(body, { signal } = {}) {
   console.log(`[Cloud-Transfer] 开始处理 ${meta.artist || ''} - ${meta.title || adamId} (音质: ${quality})`);
   const workTmpDir = resolveWorkTmpDir();
   let tempAudioInputPath = null;
+  let transferTmpDir = null;
 
   try {
+  // Private per-transfer scratch dir (0700, unpredictable). Every scratch file
+  // lives inside it, so a single recursive rm cleans up even on partial/early
+  // failures, and predictable-name /tmp symlink attacks are impossible.
+  await fs.promises.mkdir(workTmpDir, { recursive: true });
+  transferTmpDir = await fs.promises.mkdtemp(path.join(workTmpDir, 'am_xfer_'));
   const tasks = [];
 
   // 音频抓取：全程流式落盘到临时文件，仅从头部 <=512KiB 摘取 Atmos dec3 标志
   let fetchAudio = async () => {
-    const rnd = Math.random().toString(36).slice(2, 8);
     if (webplaybackM3u8) {
       // M4P 单文件 / CENC 老歌回退：webplayback 的 HLS 采用 ISO-23001-7 (CENC) 抽样加密，
       // m3u8 里 EXT-X-KEY 的 base64 只是 KID（密钥编号），并非解密密钥；
       // 必须通过 Widevine CDM 向 wrapper-lite /license 换取真实 Content Key，再用 cenc-tool 解密。
-      const encOut = path.join(workTmpDir, `am_wp_${Date.now()}_${rnd}.enc.mp4`); // 重组后的加密 fMP4
-      const decOut = path.join(workTmpDir, `am_wp_${Date.now()}_${rnd}.m4a`);     // cenc-tool 解密后的标准 m4a
+      const encOut = path.join(transferTmpDir, 'wp.enc.mp4'); // 重组后的加密 fMP4
+      const decOut = path.join(transferTmpDir, 'wp.dec.m4a'); // cenc-tool 解密后的标准 m4a
       try {
         // 1. 从 HLS 按 byterange 有界流式重组加密 fMP4（含 init moov，ffmpeg -c copy 会丢）
         await fetchCencFmp4(webplaybackM3u8, encOut);
@@ -2703,7 +2756,7 @@ async function processTransfer(body, { signal } = {}) {
         try { await fs.promises.unlink(encOut); } catch {}
       }
     }
-    const rawTmpPath = path.join(workTmpDir, `am_defrag_in_${Date.now()}_${rnd}.m4a`);
+    const rawTmpPath = path.join(transferTmpDir, 'defrag_in.m4a');
     tempAudioInputPath = rawTmpPath;
     return downloadUrlToFileWithDec3(targetAudioUrl, rawTmpPath, {
       signal: withAbortSignal(300000),
@@ -2723,14 +2776,41 @@ async function processTransfer(body, { signal } = {}) {
     const now = Date.now();
     const cached = getCachedCover(meta.coverUrl, now);
     if (cached) return cached;
+    const COVER_MAX_BYTES = 25 * 1024 * 1024;
+    // Bounded streaming read: never buffer more than 25 MiB even if the CDN
+    // omits/forges Content-Length or keeps sending beyond the limit.
+    const readCoverBounded = async (cRes) => {
+      const contentLen = Number(cRes.headers.get('content-length') || 0);
+      if (contentLen > COVER_MAX_BYTES) return null;
+      const body = cRes.body;
+      if (!body) return null;
+      const reader = body.getReader();
+      const chunks = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || !value.byteLength) continue;
+          total += value.byteLength;
+          if (total > COVER_MAX_BYTES) {
+            try { await reader.cancel(); } catch {}
+            return null;
+          }
+          chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+        }
+      } finally {
+        try { reader.releaseLock(); } catch {}
+      }
+      if (!chunks.length) return null;
+      return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
+    };
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
         const cRes = await fetch(meta.coverUrl, { redirect: 'error', signal: withAbortSignal(8000) });
         if (cRes.ok) {
-          const contentLen = Number(cRes.headers.get('content-length') || 0);
-          if (contentLen > 25 * 1024 * 1024) return null;
-          const buf = new Uint8Array(await cRes.arrayBuffer());
-          if (buf.length > 25 * 1024 * 1024) return null;
+          const buf = await readCoverBounded(cRes);
+          if (!buf) return null;
           const isPng = buf.length >= 4 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
           const isJpg = buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
           if (!isPng && !isJpg) return null;
@@ -3070,7 +3150,7 @@ async function processTransfer(body, { signal } = {}) {
       stripBitrateBox,
       tagMp4,
       validateDefragged,
-      tmpDir: workTmpDir,
+      tmpDir: transferTmpDir,
       unlinkInputAfterFfmpeg: true
     });
     tempAudioInputPath = null;
@@ -3166,8 +3246,9 @@ async function processTransfer(body, { signal } = {}) {
 
   // 4.2 单曲压缩模式 (可选将单曲与对应歌词打包为单个 .zip 上传)
   if (zip) {
-    const singleDir = path.join(workTmpDir, `am_single_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
-    await fs.promises.mkdir(singleDir, { recursive: true });
+    // Persistent outputs (noUpload mode returns these paths to the caller) must
+    // live outside transferTmpDir; mkdtemp gives a private unpredictable dir.
+    const singleDir = await fs.promises.mkdtemp(path.join(workTmpDir, 'am_single_'));
     try {
       await renderFinalAudioToPath(path.join(singleDir, standardM4aName));
 
@@ -3242,7 +3323,7 @@ async function processTransfer(body, { signal } = {}) {
 
   // 4.2.5 本地处理模式 (免上传至 Gofile，供 Telegram Bot 或内网其他服务直接取用)
   if (noUpload) {
-    const targetDir = safeOutputDir || path.join(workTmpDir, `am_tg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
+    const targetDir = safeOutputDir || await fs.promises.mkdtemp(path.join(workTmpDir, 'am_tg_'));
     await fs.promises.mkdir(targetDir, { recursive: true });
     const audioFilePath = path.join(targetDir, standardM4aName);
     const audioOut = await renderFinalAudioToPath(audioFilePath);
@@ -3305,12 +3386,12 @@ async function processTransfer(body, { signal } = {}) {
   }
 
   // 4.3 常规单文件上传至 Gofile (统一经 uploadFileToGofile 享受节点失效自动重选与非 JSON 防护)
-  const tmpUploadDir = path.join(workTmpDir, `am_up_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
-  await fs.promises.mkdir(tmpUploadDir, { recursive: true });
+  const tmpUploadDir = path.join(transferTmpDir, 'upload');
   let resultData = {};
   let currentParentFolder = folderId;
   let currentGuestToken = token;
   try {
+    await fs.promises.mkdir(tmpUploadDir, { recursive: true });
     const audioPath = path.join(tmpUploadDir, standardM4aName);
     await renderFinalAudioToPath(audioPath);
     resultData = await uploadFileToGofile(audioPath, standardM4aName, {
@@ -3374,6 +3455,11 @@ async function processTransfer(body, { signal } = {}) {
   } finally {
     if (tempAudioInputPath) {
       try { await fs.promises.unlink(tempAudioInputPath); } catch {}
+    }
+    if (transferTmpDir) {
+      try {
+        await fs.promises.rm(transferTmpDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      } catch {}
     }
   }
 }
@@ -4181,13 +4267,15 @@ async function handleRequest(req, res) {
     }
 
     // 连接中断取消传播（仅非 finalizeBatch：finalize 打包上传允许切后台继续并用 batchId 补查）
+    // 必须监听 res 的 close：Node 16+ 中 req 的 close 在请求体读完时就已触发，之后再挂
+    // 监听器收不到客户端断开事件，慢速下载/队列任务会一直跑到超时并滞留临时目录。
     const reqAbortCtl = new AbortController();
     const onReqClose = () => {
       if (!res.writableEnded && !body.finalizeBatch) {
         reqAbortCtl.abort(new Error('Client disconnected'));
       }
     };
-    req.on('close', onReqClose);
+    res.on('close', onReqClose);
 
     try {
       const taskName = body.meta?.title ? `${body.meta.artist || ''} - ${body.meta.title} (${body.quality || 'Lossless'})` : (body.adamId || 'Transfer');
@@ -4199,7 +4287,7 @@ async function handleRequest(req, res) {
           signal: reqAbortCtl.signal
         }
       );
-      req.off('close', onReqClose);
+      res.off('close', onReqClose);
 
       if (ledgerTrackClaimed && batchKey) {
         const led = webBatchQuotaLedger.get(batchKey);
@@ -4230,7 +4318,7 @@ async function handleRequest(req, res) {
         res.end(JSON.stringify({ status: 'ok', data: result }));
       }
     } catch (err) {
-      req.off('close', onReqClose);
+      res.off('close', onReqClose);
       // 失败曲目退回 1 首预留，绝不误删整批台账让后续曲目异常计费
       if (singleTrackReserved > 0) {
         try { refundWebQuota(clientIp, singleTrackReserved, reqDateStr); } catch {}
@@ -4369,6 +4457,8 @@ function isCleanableTmpEntry(entry) {
     entry.startsWith('am_tg_') ||
     entry.startsWith('am_up_') ||
     entry.startsWith('am_wp_') ||
+    entry.startsWith('am_xfer_') ||
+    entry.startsWith('am_single_') ||
     // 临时歌词文件：原先无任何清理逻辑，会长期堆积
     entry.startsWith('am_lyr_only_') ||
     entry.startsWith('am_lyr_fix_');
@@ -4458,6 +4548,7 @@ export {
   getCoverCacheStats,
   packZipFolder,
   uploadZipStreamToGofile,
+  fetchCencFmp4,
   sanitizeFilename,
   renderNameTemplate,
   renderZipTemplate,

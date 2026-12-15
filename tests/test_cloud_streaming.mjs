@@ -29,7 +29,8 @@ const {
   validateDefragged,
   stripBitrateBox,
   packZipFolder,
-  uploadZipStreamToGofile
+  uploadZipStreamToGofile,
+  fetchCencFmp4
 } = await import('../cloud-service.mjs');
 
 const {
@@ -40,7 +41,7 @@ const {
   scanTopLevelMp4Boxes
 } = await import('../utils/mp4Stream.mjs');
 
-const { planStoredZip } = await import('../utils/streamZip.mjs');
+const { planStoredZip, postMultipartZipStream } = await import('../utils/streamZip.mjs');
 
 const execFileAsync = promisify(execFile);
 
@@ -156,10 +157,14 @@ async function verifyZipWithPython(zipPath, expectedMap) {
     '        assert (info.flag_bits & 0x800) != 0, f"missing UTF-8 bit11 on {info.filename}"',
     '        assert info.compress_type == zipfile.ZIP_STORED',
     '        out[info.filename] = len(zf.read(info.filename))',
-    'print(json.dumps(out, ensure_ascii=False))'
+    'print(json.dumps(out, ensure_ascii=True))'
   ].join('\n');
   const pyBin = process.platform === 'win32' ? 'python' : 'python3';
-  const { stdout } = await execFileAsync(pyBin, ['-c', pyCode, zipPath], { timeout: 20000 });
+  // Force UTF-8 stdout so non-ASCII entry names survive Windows consoles (GBK/cp936).
+  const { stdout } = await execFileAsync(pyBin, ['-c', pyCode, zipPath], {
+    timeout: 20000,
+    env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' }
+  });
   const parsed = JSON.parse(stdout.trim());
   for (const [k, v] of Object.entries(expectedMap)) {
     assert.equal(parsed[k], v, `ZIP 内条目 ${k} 大小不匹配`);
@@ -275,6 +280,103 @@ async function testStreamingZipAndMultipartUpload() {
     await fs.promises.rm(dir, { recursive: true, force: true });
   }
   console.log('✔ 纯流式 ZIP_STORED + 精确 Content-Length 直传 + Python CRC 交叉校验全通过');
+}
+
+async function testMultipartResponseCap() {
+  console.log('3b. 验证 multipart 上传响应体大小上限，防止异常服务端刷爆内存...');
+  const dir = await makeTempDir('am_respcap_');
+  const srv = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(Buffer.alloc(3 * 1024 * 1024, 0x20)); // 3 MiB > 2 MiB 上限
+    });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  try {
+    await fs.promises.writeFile(path.join(dir, 'a.bin'), Buffer.alloc(1024, 0x41));
+    const plan = await planStoredZip(dir, ['a.bin']);
+    let err = null;
+    try {
+      await postMultipartZipStream(`http://127.0.0.1:${srv.address().port}/upload`, plan, {
+        fileName: 'a.zip',
+        timeoutMs: 5000
+      });
+    } catch (e) {
+      err = e;
+    }
+    assert.ok(err && /响应体过大/.test(err.message), '超过 maxResponseBytes 的响应必须被拒绝');
+  } finally {
+    await new Promise((r) => srv.close(r));
+    await fs.promises.rm(dir, { recursive: true, force: true });
+  }
+  console.log('✔ multipart 响应体上限保护通过');
+}
+
+async function testCencFmp4StreamingRange() {
+  console.log('3c. 验证 CENC fMP4 分片流式读取：CDN 忽略 Range 返回无限 200 流时仍按窗口截取并及时取消...');
+  const initBody = Buffer.from(Array.from({ length: 64 }, (_, i) => (i + 1) & 0xff));
+  const mediaFirstChunk = Buffer.from(Array.from({ length: 1024 }, (_, i) => (i * 7 + 3) & 0xff));
+  let mediaResClosed = false;
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/pl.m3u8') {
+      res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
+      res.end([
+        '#EXTM3U',
+        '#EXT-X-VERSION:7',
+        '#EXT-X-MAP:URI="init.mp4",BYTERANGE="16@0"',
+        '#EXT-X-BYTERANGE:32@8',
+        'media.mp4',
+        '#EXT-X-ENDLIST'
+      ].join('\n'));
+      return;
+    }
+    if (req.url === '/init.mp4') {
+      res.writeHead(206, {
+        'Content-Type': 'video/mp4',
+        'Content-Length': '16',
+        'Content-Range': 'bytes 0-15/64'
+      });
+      res.end(initBody.subarray(0, 16));
+      return;
+    }
+    if (req.url === '/media.mp4') {
+      // 故意忽略 Range：返回 200，并持续写入；客户端拿够 [8, 40) 后应 cancel 读取，避免无限下载/整文件进内存。
+      res.writeHead(200, { 'Content-Type': 'video/mp4' });
+      res.on('close', () => { mediaResClosed = true; });
+      res.write(mediaFirstChunk);
+      const timer = setInterval(() => {
+        if (res.destroyed || res.writableEnded) {
+          clearInterval(timer);
+          return;
+        }
+        res.write(Buffer.alloc(64 * 1024, 0x5a));
+      }, 10);
+      res.on('close', () => clearInterval(timer));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const dir = await makeTempDir('am_cenc_');
+  try {
+    const out = path.join(dir, 'enc.mp4');
+    const started = Date.now();
+    const segCount = await fetchCencFmp4(`http://127.0.0.1:${srv.address().port}/pl.m3u8`, out);
+    const elapsed = Date.now() - started;
+    assert.equal(segCount, 1);
+    assert.ok(elapsed < 3000, `Range 被忽略时必须在拿够窗口后及时取消 (${elapsed}ms)`);
+    const got = await fs.promises.readFile(out);
+    const expected = Buffer.concat([initBody.subarray(0, 16), mediaFirstChunk.subarray(8, 40)]);
+    assert.equal(Buffer.compare(got, expected), 0, '输出的 init + 分片窗口字节必须精确一致');
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(mediaResClosed, true, '客户端应在拿够字节后关闭媒体响应流');
+  } finally {
+    await new Promise((r) => srv.close(r));
+    await fs.promises.rm(dir, { recursive: true, force: true });
+  }
+  console.log('✔ CENC fMP4 流式 Range 截取 + 早取消通过');
 }
 
 async function generateFmp4Sample(outPath, codec, durationSec) {
@@ -470,6 +572,8 @@ async function main() {
   await testByteBoundedLruCache();
   await testExclusiveAsyncAllocation();
   await testStreamingZipAndMultipartUpload();
+  await testMultipartResponseCap();
+  await testCencFmp4StreamingRange();
   await testStreamingMp4AgainstLegacyAndAtmos();
   console.log('\n🎉 am-cloud 全部流式与内存/磁盘优化测试通过！');
 }
