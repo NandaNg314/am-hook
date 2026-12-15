@@ -595,6 +595,7 @@ const I18N = {
 • <b>专辑链接：</b> <code>https://music.apple.com/cn/album/叶惠美/1468058165</code>
 • <b>歌单链接：</b> <code>https://music.apple.com/us/playlist/top-100-global/pl.d25f5d1181894928af76c85c967f8f31</code>
 • <b>MV 链接：</b> <code>https://music.apple.com/us/music-video/born-again/1794822079</code>
+• <b>搜索 MV：</b> 发送 <code>/mv 周杰伦</code> 或 <code>mv Runway</code>（直接发关键词也会同步附带 MV）
 • <b>纯歌曲ID：</b> <code>1468058171</code>
 
 ⚡ <b>核心功能亮点：</b>
@@ -629,6 +630,7 @@ Send me any Apple Music song, album, playlist, or artist link, for example:
 • <b>Album link:</b> <code>https://music.apple.com/us/album/lover/1468058165</code>
 • <b>Playlist link:</b> <code>https://music.apple.com/us/playlist/top-100-global/pl.d25f5d1181894928af76c85c967f8f31</code>
 • <b>MV link:</b> <code>https://music.apple.com/us/music-video/born-again/1794822079</code>
+• <b>Search MVs:</b> Send <code>/mv Lady Gaga</code> or <code>mv Runway</code> (regular keyword search also includes MVs)
 • <b>Track ID:</b> <code>1468058171</code>
 
 ⚡ <b>Highlights:</b>
@@ -2903,6 +2905,129 @@ function parseAppleMusicUrl(text) {
 }
 
 // ==================== Music Video (MV) 解析、卡片与转存引擎 ====================
+const mvSearchTermCache = new Map();
+function rememberMvSearchTerm(term) {
+  const clean = String(term || '').trim();
+  if (!clean) return '';
+  if (mvSearchTermCache.size >= 500) {
+    const oldest = mvSearchTermCache.keys().next().value;
+    if (oldest !== undefined) mvSearchTermCache.delete(oldest);
+  }
+  const key = Math.random().toString(36).slice(2, 10);
+  mvSearchTermCache.set(key, clean);
+  return key;
+}
+
+/** 识别「mv 关键词」/「关键词 mv」/「周杰伦mv」/「mv周杰伦」等纯 MV 搜索意图（避免误伤 movie/move 等英文单词） */
+function extractMvOnlySearchTerm(rawText) {
+  const s = String(rawText || '').trim();
+  const prefixSpaced = s.match(/^mv[\s:：]+(.+)$/i);
+  if (prefixSpaced) return prefixSpaced[1].trim();
+  const prefixCjk = s.match(/^mv([^\x00-\x7f].*)$/i);
+  if (prefixCjk) return prefixCjk[1].trim();
+  const suffixSpaced = s.match(/^(.+?)[\s]+mv$/i);
+  if (suffixSpaced) return suffixSpaced[1].trim();
+  const suffixCjk = s.match(/^(.+[^\x00-\x7f])mv$/i);
+  if (suffixCjk) return suffixCjk[1].trim();
+  return null;
+}
+
+/**
+ * 独立查询 Apple Music music-videos 搜索接口：
+ * Apple 联合搜索 types=songs,albums,artists,music-videos 在结果较多时常将 music-videos 截断为 0，
+ * 拆分为独立 types=music-videos 请求可稳定命中；中文模式并发拉取港区目录按 ID 映射简体中文标题。
+ */
+async function searchMusicVideos(term, isEn = false, limit = 8) {
+  const clean = String(term || '').trim();
+  if (!clean) return [];
+  const cap = Math.max(1, Math.min(12, Number(limit) || 8));
+  const fetchOne = async (sf, langTag) => {
+    try {
+      const r = await fetch(
+        `${HOOK_BASE}/amp/v1/catalog/${sf}/search?term=${encodeURIComponent(clean)}&types=music-videos&limit=${cap}&l=${langTag}`,
+        { signal: AbortSignal.timeout(6000) }
+      );
+      if (!r.ok) return [];
+      const j = await r.json().catch(() => null);
+      return Array.isArray(j?.results?.['music-videos']?.data) ? j.results['music-videos'].data : [];
+    } catch {
+      return [];
+    }
+  };
+
+  const [trList, hkList] = isEn
+    ? [await fetchOne('tr', 'en-GB'), []]
+    : await Promise.all([fetchOne('tr', 'zh-Hans-CN'), fetchOne('hk', 'zh-Hant-HK')]);
+
+  const hkById = new Map();
+  for (const item of hkList) {
+    if (item?.id) hkById.set(String(item.id), item);
+  }
+
+  const baseList = trList.length ? trList : hkList;
+  const seen = new Set();
+  const out = [];
+  for (const item of baseList) {
+    const id = item?.id ? String(item.id) : '';
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const localized = (!isEn && hkById.get(id)) || item;
+    const rawName = localized?.attributes?.name || item?.attributes?.name || 'MV';
+    const rawArtist = localized?.attributes?.artistName || item?.attributes?.artistName || '';
+    out.push({
+      id,
+      title: isEn ? rawName : toSimplifiedChinese(rawName),
+      artist: normalizeArtistName(isEn ? rawArtist : toSimplifiedChinese(rawArtist), isEn),
+      durationSec: Math.round(Number(item?.attributes?.durationInMillis || localized?.attributes?.durationInMillis || 0) / 1000)
+    });
+    if (out.length >= cap) break;
+  }
+  return out;
+}
+
+async function handleMvKeywordSearch(chatId, term, userLang = 'zh', existingMsgId = null) {
+  const isEn = userLang === 'en';
+  const clean = String(term || '').trim();
+  const msgId = existingMsgId || (await tgCall('sendMessage', {
+    chat_id: chatId,
+    text: isEn
+      ? `🎬 <b>Searching Music Videos for "${escapeHtml(clean)}"...</b>`
+      : `🎬 <b>正在搜索「${escapeHtml(clean)}」相关 MV...</b>`,
+    parse_mode: 'HTML'
+  })).message_id;
+
+  const mvs = await searchMusicVideos(clean, isEn, 8);
+  if (!mvs.length) {
+    await tgCall('editMessageText', {
+      chat_id: chatId,
+      message_id: msgId,
+      text: isEn
+        ? `😕 No music videos found for "<b>${escapeHtml(clean)}</b>". Try searching the artist name or paste an Apple Music MV link directly.`
+        : `😕 未找到与「<b>${escapeHtml(clean)}</b>」相关的 MV，建议尝试搜索歌手名（如 <code>/mv 周杰伦</code>）或直接粘贴 Apple Music MV 链接。`,
+      parse_mode: 'HTML'
+    });
+    return;
+  }
+
+  const kb = mvs.map((mv) => {
+    const dur = mv.durationSec > 0
+      ? ` (${Math.floor(mv.durationSec / 60)}:${String(mv.durationSec % 60).padStart(2, '0')})`
+      : '';
+    const label = `🎬 ${mv.title}${mv.artist ? ` - ${mv.artist}` : ''}${dur}`;
+    return [{ text: label.length > 44 ? label.slice(0, 42) + '..' : label, callback_data: `mv_pick:${mv.id}` }];
+  });
+
+  await tgCall('editMessageText', {
+    chat_id: chatId,
+    message_id: msgId,
+    text: isEn
+      ? `🎬 <b>Music Video Results for "${escapeHtml(clean)}" (${mvs.length}):</b>\nTap a video below to choose resolution:`
+      : `🎬 <b>「${escapeHtml(clean)}」MV 搜索结果（共 ${mvs.length} 条）：</b>\n点击下方 MV 即可打开清晰度与下载面板：`,
+    parse_mode: 'HTML',
+    reply_markup: { inline_keyboard: kb }
+  });
+}
+
 function buildMvCacheKey(mvId, presetKey, delivery, isEn) {
   const safePreset = String(presetKey || '1080p').toLowerCase().replace(/[^a-z0-9_-]/g, '');
   const safeDelivery = delivery === 'gofile' ? 'gofile' : 'tg';
@@ -2912,9 +3037,10 @@ function buildMvCacheKey(mvId, presetKey, delivery, isEn) {
 async function fetchMvDetails(mvId, storefront = 'hk', userLang = 'zh') {
   const isEn = userLang === 'en';
   const origSf = String(storefront || 'hk').toLowerCase();
+  // 中文模式优先查港/陆/台目录拿中文标题与艺人名，实际解密播放由 /parse/mv 独立走土区账号
   const sfs = isEn
     ? [...new Set(['us', origSf, 'gb', 'hk', 'tw', 'cn', 'tr'])]
-    : [...new Set(['tr', origSf, 'cn', 'hk', 'tw', 'us'])];
+    : [...new Set(['hk', 'cn', 'tw', origSf, 'tr', 'us'])];
 
   let meta = {
     mvId: String(mvId),
@@ -8106,10 +8232,12 @@ async function handleUpdate(update) {
       // /help 额外附上指令速查（很多人不知道 /changelog、/stats、/lang 的存在）
       const commandCheatSheet = isEnHelp
         ? `\n\n⌨️ <b>Available Commands:</b>
+• <code>/mv keyword</code> — Search HD Music Videos directly (or send <code>mv keyword</code>)
 • <code>/changelog</code> — What's New & full release history
 • <code>/stats</code> — Your daily quota & server bandwidth
 • <code>/lang</code> — Switch between English / 中文`
         : `\n\n⌨️ <b>可用指令：</b>
+• <code>/mv 关键词</code> — 专搜高清 MV（也可直接发 <code>mv 关键词</code> 或 <code>关键词mv</code>）
 • <code>/changelog</code> — 最新更新说明与历史版本记录
 • <code>/stats</code> — 查询今日剩余配额与服务器带宽
 • <code>/lang</code> — 切换中文 / English`;
@@ -8222,6 +8350,45 @@ ${quotaText}
         text: msgText,
         parse_mode: 'HTML'
       });
+      return;
+    }
+
+    // 专搜 MV 命令：/mv <关键词> 或 /mv <Apple Music MV 链接>
+    const mvCmdMatch = text.match(/^\/mv(?:@\w+)?(?:\s+([\s\S]+))?$/i);
+    if (mvCmdMatch) {
+      const mvUserLang = getUserLang(chatId, msg.from?.language_code);
+      const isEnMv = mvUserLang === 'en';
+      const mvArg = (mvCmdMatch[1] || '').trim();
+      if (!mvArg) {
+        await tgCall('sendMessage', {
+          chat_id: chatId,
+          text: isEnMv
+            ? '🎬 <b>Search Music Videos:</b>\nSend <code>/mv keyword</code> (e.g. <code>/mv Lady Gaga</code>) or <code>mv keyword</code>, or paste an Apple Music MV link directly.'
+            : '🎬 <b>搜索高清 MV：</b>\n请发送 <code>/mv 关键词</code>（例如 <code>/mv 周杰伦</code> 或 <code>/mv Runway</code>），也可以直接发 <code>mv 关键词</code> 或粘贴 Apple Music MV 链接。',
+          parse_mode: 'HTML'
+        });
+        return;
+      }
+      const parsedMvLink = parseAppleMusicUrl(mvArg);
+      if (parsedMvLink?.type === 'mv') {
+        const loadingMsg = await tgCall('sendMessage', {
+          chat_id: chatId,
+          text: isEnMv ? '🎬 <b>Resolving music video...</b>' : '🎬 <b>正在解析 MV 元数据与可用清晰度...</b>',
+          parse_mode: 'HTML'
+        });
+        try {
+          const mvData = await fetchMvDetails(parsedMvLink.mvId, parsedMvLink.storefront, mvUserLang);
+          await sendMvCardMessage({ chatId, loadingMessageId: loadingMsg.message_id, mvData, userLang: mvUserLang });
+        } catch (e) {
+          await tgCall('editMessageText', {
+            chat_id: chatId,
+            message_id: loadingMsg.message_id,
+            text: `❌ ${isEnMv ? 'Failed to resolve MV' : '解析 MV 失败'}: ${escapeHtml(e.message)}`
+          });
+        }
+        return;
+      }
+      await handleMvKeywordSearch(chatId, mvArg, mvUserLang);
       return;
     }
 
@@ -8908,27 +9075,34 @@ ${quotaText}
 
     const parsed = parseAppleMusicUrl(text);
     if (!parsed) {
-      // 支持直接在 TG 机器人中输入关键词搜索歌曲/专辑/艺人（复用 pick: / art_album: / art_back: 回调）
+      // 支持直接在 TG 机器人中输入关键词搜索歌曲/专辑/MV/艺人（支持「mv 关键词」或「关键词 mv」直达纯 MV 搜索）
       if (!text.startsWith('/') && !/^https?:\/\//i.test(text) && text.length >= 2 && text.length <= 80) {
+        const mvOnlyTerm = extractMvOnlySearchTerm(text);
+        if (mvOnlyTerm) {
+          await handleMvKeywordSearch(chatId, mvOnlyTerm, userLang);
+          return;
+        }
         const searchMsg = await tgCall('sendMessage', {
           chat_id: chatId,
           text: isEn ? `🔍 <b>Searching Apple Music for "${escapeHtml(text)}"...</b>` : `🔍 <b>正在 Apple Music 搜索「${escapeHtml(text)}」...</b>`,
           parse_mode: 'HTML'
         });
         try {
-          // 优先在土区目录搜索（确保返回的曲目/专辑/MV ID 100% 兼容土区解密账号）
-          const searchRes = await fetch(`${HOOK_BASE}/amp/v1/catalog/tr/search?term=${encodeURIComponent(text)}&types=songs,albums,artists,music-videos&limit=5&l=en-GB`, {
-            signal: AbortSignal.timeout(6000)
-          });
+          // 优先在土区目录搜索（确保曲目/专辑/MV ID 100% 兼容土区解密账号），并独立并发查询 music-videos 绕开 Apple 联合搜索截断
+          const [searchRes, mvs] = await Promise.all([
+            fetch(`${HOOK_BASE}/amp/v1/catalog/tr/search?term=${encodeURIComponent(text)}&types=songs,albums,artists&limit=5&l=en-GB`, {
+              signal: AbortSignal.timeout(6000)
+            }),
+            searchMusicVideos(text, isEn, 5)
+          ]);
           const searchJson = searchRes.ok ? await searchRes.json() : {};
           const songs = searchJson.results?.songs?.data || [];
           const albums = searchJson.results?.albums?.data || [];
           const artists = searchJson.results?.artists?.data || [];
-          const mvs = searchJson.results?.['music-videos']?.data || [];
 
           if (songs.length || albums.length || artists.length || mvs.length) {
             const kb = [];
-            for (const s of songs.slice(0, 5)) {
+            for (const s of songs.slice(0, 4)) {
               const sName = isEn ? (s.attributes?.name || 'Track') : toSimplifiedChinese(s.attributes?.name || 'Track');
               const sArt = normalizeArtistName(s.attributes?.artistName || '', isEn);
               const label = `🎵 ${sName} - ${sArt}`;
@@ -8940,22 +9114,24 @@ ${quotaText}
               const label = `💿 ${aName} - ${aArt}`;
               kb.push([{ text: label.length > 42 ? label.slice(0, 40) + '..' : label, callback_data: `art_album:${al.id}` }]);
             }
-            for (const mv of mvs.slice(0, 2)) {
-              const mName = isEn ? (mv.attributes?.name || 'MV') : toSimplifiedChinese(mv.attributes?.name || 'MV');
-              const mArt = normalizeArtistName(mv.attributes?.artistName || '', isEn);
-              const label = `🎬 [MV] ${mName} - ${mArt}`;
+            for (const mv of mvs.slice(0, 3)) {
+              const label = `🎬 [MV] ${mv.title}${mv.artist ? ` - ${mv.artist}` : ''}`;
               kb.push([{ text: label.length > 42 ? label.slice(0, 40) + '..' : label, callback_data: `mv_pick:${mv.id}` }]);
             }
             for (const ar of artists.slice(0, 2)) {
               const arName = normalizeArtistName(ar.attributes?.name || 'Artist', isEn);
               kb.push([{ text: `👤 ${isEn ? 'Artist' : '歌手'}: ${arName}`, callback_data: `art_back:${ar.id}` }]);
             }
+            if (mvs.length > 0) {
+              const mvSearchKey = rememberMvSearchTerm(text);
+              kb.push([{ text: isEn ? `🎬 More Music Videos for "${text.slice(0, 14)}"` : `🎬 只看更多 MV（/mv ${text.slice(0, 12)}）`, callback_data: `mv_more:${mvSearchKey}` }]);
+            }
             await tgCall('editMessageText', {
               chat_id: chatId,
               message_id: searchMsg.message_id,
               text: isEn
-                ? `🔎 <b>Search Results for "${escapeHtml(text)}":</b>\nTap a track, album, or artist below to open:`
-                : `🔎 <b>「${escapeHtml(text)}」搜索结果：</b>\n点击下方单曲、专辑或歌手即可直接打开下载面板：`,
+                ? `🔎 <b>Search Results for "${escapeHtml(text)}":</b>\nTap a track, album, MV, or artist below (tip: send <code>/mv keyword</code> for MV-only search):`
+                : `🔎 <b>「${escapeHtml(text)}」搜索结果：</b>\n点击下方单曲、专辑、MV 或歌手即可直接打开下载面板（专搜 MV 请发 <code>/mv 关键词</code> 或 <code>mv 关键词</code>）：`,
               parse_mode: 'HTML',
               reply_markup: { inline_keyboard: kb }
             });
@@ -10002,6 +10178,22 @@ ${quotaText}
       return;
     }
 
+    if (data.startsWith('mv_more:')) {
+      const key = data.split(':')[1] || '';
+      const term = mvSearchTermCache.get(key);
+      if (!term) {
+        await tgCall('answerCallbackQuery', {
+          callback_query_id: cb.id,
+          text: isEn ? 'Search expired, please send /mv <keyword>' : '搜索已过期，请直接发送 /mv 关键词',
+          show_alert: true
+        });
+        return;
+      }
+      await tgCall('answerCallbackQuery', { callback_query_id: cb.id });
+      await handleMvKeywordSearch(chatId, term, userLang);
+      return;
+    }
+
     if (data.startsWith('mv_pick:')) {
       const mvId = data.split(':')[1];
       await tgCall('answerCallbackQuery', { callback_query_id: cb.id });
@@ -10810,6 +11002,7 @@ async function startBot() {
     try {
       const userCommands = [
         { command: 'start', description: '启动与语言切换 / Start & Language' },
+        { command: 'mv', description: '搜索高清 MV / Search Music Videos' },
         { command: 'ui', description: '切换界面模式 (卡片/按钮) / Switch UI Mode' },
         { command: 'tags', description: '音乐标签语言 BCP-47 / Audio Tag Language' },
         { command: 'changelog', description: '最新更新说明与版本历史 / What\'s New' },
@@ -10819,6 +11012,7 @@ async function startBot() {
       ];
       const ownerCommands = [
         { command: 'start', description: '启动与语言切换 / Start & Language' },
+        { command: 'mv', description: '搜索高清 MV / Search Music Videos' },
         { command: 'ui', description: '切换界面模式 (卡片/按钮) / Switch UI Mode' },
         { command: 'tags', description: '音乐标签语言 BCP-47 / Audio Tag Language' },
         { command: 'changelog', description: '最新更新说明与版本历史 / What\'s New' },
