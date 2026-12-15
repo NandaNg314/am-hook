@@ -89,7 +89,9 @@ async function runTests() {
   const mediaBody = [
     '#EXTM3U',
     '#EXT-X-MAP:URI="init.mp4",BYTERANGE="1200@0"',
-    '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="data:text/plain;charset=UTF-16;base64,QUFBQQ==",KEYFORMAT="com.microsoft.playready"',
+    '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://itunes.apple.com/p123",KEYFORMAT="com.apple.streamingkeydelivery",KEYFORMATVERSIONS="1"',
+    '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="data:text/plain;charset=UTF-16;base64,QUFBQQ==",KEYFORMAT="com.microsoft.playready",KEYFORMATVERSIONS="1"',
+    '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="data:text/plain;base64,V1Y=",KEYFORMAT="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed",KEYFORMATVERSIONS="1"',
     '#EXTINF:4.000,',
     '#EXT-X-BYTERANGE:5000@1200',
     'seg.mp4',

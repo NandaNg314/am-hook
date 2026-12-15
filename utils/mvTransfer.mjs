@@ -286,9 +286,9 @@ export function parseMvMedia(mediaBody, mediaUrl) {
           || /9a04f079-9840-4286-ab92-e65be0885f95/i.test(a.KEYFORMAT || '');
         if (isPlayReady && uri.startsWith('data:')) {
           key = uri;
-        } else {
-          key = null;
         }
+        // 注意：绝不能在 else 里把 key 置 null！Apple MV 会连续声明 FairPlay / PlayReady / Widevine
+        // 多条 #EXT-X-KEY，遇到紧随其后的 Widevine 行时必须保留已解析的 PlayReady 密钥。
       }
     } else if (line.startsWith('#EXT-X-MAP:')) {
       const a = parseHlsAttributes(line.slice(11));
