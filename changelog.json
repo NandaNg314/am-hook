@@ -1,12 +1,36 @@
 {
-  "latestVersion": "2.12",
-  "date": "2026-11-21",
-  "oneLinerVersion": "2.12",
+  "latestVersion": "2.13",
+  "date": "2026-12-15",
+  "oneLinerVersion": "2.13",
   "oneLiner": {
-    "zh": "修复单曲/专辑下载的多处必现崩溃与状态卡死，加固云端批量打包与临时文件清理，并修正歌词语言与 Telegram 审批卡片",
-    "en": "Fixed reproducible crashes and stuck download states, hardened cloud batch packaging and temp-file cleanup, and corrected lyrics language selection and Telegram approval cards"
+    "zh": "新增 MV 云端转存与 Telegram 机器人高清 MV 直发/搜索，并升级原生低内存流式转存与高速解析引擎",
+    "en": "Added MV cloud transfer and Telegram Bot HD MV download/search, plus streaming low-memory transfers and a faster native resolver"
   },
   "releases": [
+    {
+      "version": "2.13",
+      "date": "2026-12-15",
+      "oneLiner": {
+        "zh": "新增 MV 云端转存与 Telegram 机器人高清 MV 直发/搜索，并升级原生低内存流式转存与高速解析引擎",
+        "en": "Added MV cloud transfer and Telegram Bot HD MV download/search, plus streaming low-memory transfers and a faster native resolver"
+      },
+      "title": {
+        "zh": "MV 云转存与 TG 高清直发 · 原生高速架构升级",
+        "en": "MV Cloud Save & Telegram HD Delivery · Faster Native Engine"
+      },
+      "items": {
+        "zh": [
+          "🎬 网页 MV 页新增「云端转存」：支持所选画质与音轨在服务端高速解密封装为标准 MP4 并直传 Gofile，支持随时取消与一键复制链接",
+          "🤖 Telegram 机器人支持 MV 下载与搜索：直接发送 Apple Music MV 链接或关键词搜索即可点选清晰度（最高 4K / 1080p），一键直发 TG 原生视频（含归档秒传）或转存 Gofile",
+          "⚡ 底层架构与内存优化：切换到原生高速解析后端并落地全链路流式解碎片与零落盘流式 ZIP，大幅降低内存占用与响应延迟"
+        ],
+        "en": [
+          "🎬 Web MV Cloud Save: decrypt, mux, and upload your selected video & audio tracks to Gofile directly on the server, with instant cancellation and one-click link copy",
+          "🤖 Telegram Bot MV support: paste any Apple Music MV link or search by keyword to pick a resolution (up to 4K / 1080p) and deliver natively to Telegram (with instant archive cache) or Gofile",
+          "⚡ Engine & memory upgrade: faster native resolver plus streaming MP4 defrag/tagging and zero-disk streaming ZIP for lower memory usage and faster transfers"
+        ]
+      }
+    },
     {
       "version": "2.12",
       "date": "2026-11-21",

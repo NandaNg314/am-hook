@@ -35,6 +35,13 @@ import {
   writeStoredZipFile,
   postMultipartZipStream
 } from './utils/streamZip.mjs';
+import {
+  isAllowedAppleMediaUrl,
+  parseMvMaster,
+  selectMvTracks,
+  buildMvPresets,
+  processMvDownload
+} from './utils/mvTransfer.mjs';
 
 dns.setDefaultResultOrder('ipv4first');
 
@@ -3867,6 +3874,345 @@ function readJsonBody(req, maxBytes = MAX_JSON_BODY_BYTES) {
   });
 }
 
+/**
+ * 补齐 MV 元数据（通过本地 am-hook catalog API）并有界下载封面图。
+ * 遵循 AGENTS.md §2.1 Storefront 语言码规则与中英双语标签约定。
+ */
+async function enrichMvMetaAndCover(adamId, rawMeta, { isEn, workDir, signal }) {
+  const meta = { ...(rawMeta && typeof rawMeta === 'object' ? rawMeta : {}) };
+  const hasChinese = (t) => /[\u4e00-\u9fa5]/.test(t || '');
+  const catalogLangFor = (sf, wantEn) => {
+    const c = String(sf || 'us').toLowerCase();
+    if (wantEn) return (c === 'us' || c === 'jp') ? 'en-US' : 'en-GB';
+    if (c === 'hk') return 'zh-Hant-HK';
+    if (c === 'tw') return 'zh-Hant-TW';
+    if (c === 'cn' || c === 'us') return 'zh-Hans-CN';
+    if (c === 'jp') return 'ja';
+    return 'en-GB';
+  };
+
+  const needCatalog = adamId && (
+    !meta.title || !meta.artist || !meta.coverUrl ||
+    (isEn && (hasChinese(meta.title) || hasChinese(meta.artist)))
+  );
+  if (needCatalog) {
+    const storefronts = isEn
+      ? ['us', 'gb', 'hk', 'tw', 'cn', 'tr']
+      : ['tr', 'cn', 'hk', 'tw', 'us'];
+    for (const sf of storefronts) {
+      if (signal?.aborted) break;
+      try {
+        const langTag = catalogLangFor(sf, isEn);
+        const res = await fetch(`${HOOK_BASE}/amp/v1/catalog/${sf}/music-videos/${encodeURIComponent(String(adamId))}?l=${langTag}`, {
+          signal: AbortSignal.timeout(4000)
+        });
+        if (!res.ok) continue;
+        const doc = await res.json().catch(() => null);
+        const attr = doc?.data?.[0]?.attributes;
+        if (!attr) continue;
+        if (!meta.title || (isEn && hasChinese(meta.title))) {
+          if (attr.name) meta.title = attr.name;
+        }
+        if (!meta.artist || (isEn && hasChinese(meta.artist))) {
+          if (attr.artistName) meta.artist = attr.artistName;
+        }
+        if (!meta.album && attr.albumName) meta.album = attr.albumName;
+        if (!meta.date && attr.releaseDate) meta.date = String(attr.releaseDate).slice(0, 10);
+        if (!meta.genre && Array.isArray(attr.genreNames) && attr.genreNames.length) meta.genre = attr.genreNames[0];
+        if (!meta.coverUrl && attr.artwork?.url) {
+          meta.coverUrl = String(attr.artwork.url).replace('{w}', '1200').replace('{h}', '1200').replace('{f}', 'jpg').replace('{c}', 'bb');
+        }
+        if (meta.title && meta.artist && (!isEn || (!hasChinese(meta.title) && !hasChinese(meta.artist)))) {
+          break;
+        }
+      } catch {}
+    }
+  }
+
+  if (!isEn) {
+    if (meta.title && hasChinese(meta.title)) meta.title = toSimplifiedChinese(meta.title);
+    if (meta.artist && hasChinese(meta.artist)) meta.artist = toSimplifiedChinese(meta.artist);
+    if (meta.album && hasChinese(meta.album)) meta.album = toSimplifiedChinese(meta.album);
+  }
+  if (!meta.title) meta.title = adamId ? `MV_${adamId}` : 'Music_Video';
+  if (!meta.artist) meta.artist = 'Apple Music';
+
+  // 有界流式拉取封面（<= 25 MiB）
+  let coverPath = null;
+  if (meta.coverUrl && isAllowedCoverUrl(meta.coverUrl) && workDir) {
+    const COVER_MAX_BYTES = 25 * 1024 * 1024;
+    try {
+      const cRes = await fetch(meta.coverUrl, {
+        redirect: 'error',
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(8000)]) : AbortSignal.timeout(8000)
+      });
+      if (cRes.ok && cRes.body) {
+        const contentLen = Number(cRes.headers.get('content-length') || 0);
+        if (contentLen <= COVER_MAX_BYTES) {
+          const reader = cRes.body.getReader();
+          const chunks = [];
+          let total = 0;
+          let overflow = false;
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (!value || !value.byteLength) continue;
+              total += value.byteLength;
+              if (total > COVER_MAX_BYTES) {
+                overflow = true;
+                try { await reader.cancel(); } catch {}
+                break;
+              }
+              chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+            }
+          } finally {
+            try { reader.releaseLock(); } catch {}
+          }
+          if (!overflow && chunks.length) {
+            const buf = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
+            const isPng = buf.length >= 4 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+            const isJpg = buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+            if (isPng || isJpg) {
+              coverPath = path.join(workDir, isPng ? 'cover.png' : 'cover.jpg');
+              await fs.promises.writeFile(coverPath, buf);
+            }
+          }
+        }
+      }
+    } catch {}
+  }
+
+  return { meta, coverPath };
+}
+
+/**
+ * MV 云转存 / 本地直出核心调度器（PlayReady WASM 分片流式解密 + ffmpeg 无损混流 + Gofile 流式上传）
+ */
+async function processMvTransfer(body, { signal } = {}) {
+  const {
+    adamId,
+    directUrl,
+    quality = '1080p',
+    videoUrl,
+    audioUrl,
+    preferSdr = false,
+    preferAtmos = false,
+    lang = 'zh',
+    noUpload = false,
+    makeThumb = false,
+    outputDir,
+    folderId,
+    token,
+    meta: rawMeta = {}
+  } = body || {};
+  const isEn = String(lang || '').toLowerCase().startsWith('en');
+  const workTmpDir = resolveWorkTmpDir();
+  await fs.promises.mkdir(workTmpDir, { recursive: true });
+  const mvWorkDir = await fs.promises.mkdtemp(path.join(workTmpDir, 'am_mv_'));
+  let persistentDir = null;
+
+  try {
+    const { meta, coverPath } = await enrichMvMetaAndCover(adamId, rawMeta, {
+      isEn,
+      workDir: mvWorkDir,
+      signal
+    });
+
+    const scratchOut = path.join(mvWorkDir, 'muxed.mp4');
+    const scratchThumb = makeThumb ? path.join(mvWorkDir, 'thumb.jpg') : null;
+    console.log(`[MV-Transfer] 开始处理 ${meta.artist} - ${meta.title} (adamId=${adamId || 'direct'}, quality=${quality})`);
+    const t0 = Date.now();
+
+    const mvRes = await processMvDownload({
+      adamId: adamId ? String(adamId) : undefined,
+      directUrl: directUrl || undefined,
+      quality,
+      videoUrl: videoUrl || undefined,
+      audioUrl: audioUrl || undefined,
+      preferSdr: Boolean(preferSdr),
+      preferAtmos: Boolean(preferAtmos),
+      hookBase: HOOK_BASE,
+      workDir: mvWorkDir,
+      outputPath: scratchOut,
+      meta,
+      coverPath,
+      makeThumb: Boolean(makeThumb),
+      thumbPath: scratchThumb,
+      signal
+    });
+
+    const specLabel = mvRes.spec || (mvRes.height ? `${mvRes.height}p` : quality);
+    const mp4FileName = sanitizeFilename(`${meta.artist} - ${meta.title} [${specLabel}].mp4`, 140);
+    const elapsedSec = ((Date.now() - t0) / 1000).toFixed(2);
+    console.log(`[MV-Transfer] ✔ 封装完成: ${mp4FileName} (${(mvRes.size / 1048576).toFixed(2)} MiB, ${mvRes.width}x${mvRes.height}, ${elapsedSec}s)`);
+
+    if (noUpload) {
+      const safeOutDir = outputDir ? resolveSafeTmpPath(outputDir) : null;
+      persistentDir = safeOutDir || await fs.promises.mkdtemp(path.join(workTmpDir, 'am_tg_mv_'));
+      await fs.promises.mkdir(persistentDir, { recursive: true });
+      const finalMp4Path = path.join(persistentDir, mp4FileName);
+      try {
+        await fs.promises.rename(scratchOut, finalMp4Path);
+      } catch (renErr) {
+        if (renErr && renErr.code === 'EXDEV') {
+          await fs.promises.copyFile(scratchOut, finalMp4Path);
+          await fs.promises.unlink(scratchOut).catch(() => {});
+        } else {
+          throw renErr;
+        }
+      }
+      let finalThumbPath = null;
+      if (mvRes.thumbPath && fs.existsSync(mvRes.thumbPath)) {
+        finalThumbPath = path.join(persistentDir, 'thumb.jpg');
+        try {
+          await fs.promises.rename(mvRes.thumbPath, finalThumbPath);
+        } catch {
+          await fs.promises.copyFile(mvRes.thumbPath, finalThumbPath).catch(() => { finalThumbPath = null; });
+        }
+      }
+      return {
+        filePath: finalMp4Path,
+        fileName: mp4FileName,
+        size: mvRes.size,
+        width: mvRes.width,
+        height: mvRes.height,
+        duration: mvRes.duration,
+        videoCodec: mvRes.videoCodec,
+        audioCodec: mvRes.audioCodec,
+        spec: specLabel,
+        qualityTag: mvRes.qualityTag || specLabel,
+        thumbPath: finalThumbPath,
+        meta
+      };
+    }
+
+    // 云端直传 Gofile（fs.openAsBlob 流式上传，零堆压力）
+    const gofileData = await uploadFileToGofile(scratchOut, mp4FileName, {
+      folderId,
+      token,
+      mimeType: 'video/mp4'
+    });
+    return {
+      ...gofileData,
+      fileName: mp4FileName,
+      size: mvRes.size,
+      width: mvRes.width,
+      height: mvRes.height,
+      duration: mvRes.duration,
+      videoCodec: mvRes.videoCodec,
+      audioCodec: mvRes.audioCodec,
+      spec: specLabel,
+      qualityTag: mvRes.qualityTag || specLabel,
+      meta
+    };
+  } finally {
+    try {
+      await fs.promises.rm(mvWorkDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    } catch {}
+  }
+}
+
+/**
+ * HTTP 路由处理器：POST /api/cloud-transfer-mv 或 POST /api/cloud-transfer (mediaType === 'mv')
+ */
+async function handleMvTransferRequest(req, res, body, { u, clientIp, adminKey, isEn, privileged, allowLocalOutput, reqDateStr }) {
+  const adamIdRaw = body.adamId !== undefined && body.adamId !== null ? String(body.adamId).trim() : '';
+  const directUrl = typeof body.directUrl === 'string' ? body.directUrl.trim() : '';
+  const videoUrl = typeof body.videoUrl === 'string' ? body.videoUrl.trim() : '';
+  const audioUrl = typeof body.audioUrl === 'string' ? body.audioUrl.trim() : '';
+
+  if (!adamIdRaw && !directUrl) {
+    res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ status: 'error', error: isEn ? 'Missing adamId or directUrl' : '缺少 MV ID (adamId) 或视频直链' }));
+    return;
+  }
+  if (adamIdRaw && !/^\d{1,20}$/.test(adamIdRaw)) {
+    res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ status: 'error', error: 'Invalid adamId' }));
+    return;
+  }
+  for (const [label, candidate] of [['directUrl', directUrl], ['videoUrl', videoUrl], ['audioUrl', audioUrl]]) {
+    if (candidate && !isAllowedAppleMediaUrl(candidate, HOOK_BASE)) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ status: 'error', error: `Disallowed ${label}` }));
+      return;
+    }
+  }
+  if ((body.noUpload || body.outputDir) && !allowLocalOutput) {
+    res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ status: 'error', error: isEn ? 'noUpload/outputDir requires direct loopback or admin auth' : '本地直出参数仅限本机内网或管理员调用' }));
+    return;
+  }
+  if (body.outputDir) {
+    try {
+      resolveSafeTmpPath(body.outputDir);
+    } catch {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ status: 'error', error: 'Invalid outputDir: must stay inside /tmp' }));
+      return;
+    }
+  }
+
+  // MV 体积较大，预留至少 1.5GB 可用空间
+  try {
+    const needBytes = Math.max(1500 * 1024 * 1024, parseInt(body.fileSize, 10) || 0);
+    const diskCheck = ensureDiskSpace(needBytes);
+    if (!diskCheck.ok) {
+      res.writeHead(507, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ status: 'error', error: diskCheck.error }));
+      return;
+    }
+  } catch (diskErr) {
+    console.warn('[DiskGuard] MV 检查异常(继续):', diskErr.message);
+  }
+
+  let reserved = 0;
+  if (!privileged) {
+    const r = reserveWebQuota(clientIp, 1, isEn);
+    if (!r.ok) {
+      res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ status: 'error', error: r.error }));
+      return;
+    }
+    reserved = 1;
+  }
+
+  const reqAbortCtl = new AbortController();
+  const onReqClose = () => {
+    if (!res.writableEnded) {
+      reqAbortCtl.abort(new Error('Client disconnected'));
+    }
+  };
+  res.on('close', onReqClose);
+
+  try {
+    const taskName = body.meta?.title
+      ? `MV ${body.meta.artist || ''} - ${body.meta.title} (${body.quality || '1080p'})`
+      : `MV ${adamIdRaw || 'direct'}`;
+    const result = await globalQueue.enqueue(
+      () => processMvTransfer({ ...body, adamId: adamIdRaw || undefined, directUrl, videoUrl, audioUrl }, { signal: reqAbortCtl.signal }),
+      { name: taskName, source: 'mv', signal: reqAbortCtl.signal }
+    );
+    res.off('close', onReqClose);
+    if (!res.writableEnded) {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ status: 'ok', data: result }));
+    }
+  } catch (err) {
+    res.off('close', onReqClose);
+    if (reserved > 0) {
+      try { refundWebQuota(clientIp, reserved, reqDateStr); } catch {}
+    }
+    const rawMsg = err?.message || String(err);
+    console.error('[MV-Transfer] 错误:', rawMsg);
+    if (!res.writableEnded) {
+      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ status: 'error', error: rawMsg }));
+    }
+  }
+}
+
 async function handleRequest(req, res) {
   setSafeCorsHeaders(req, res);
 
@@ -4101,7 +4447,7 @@ async function handleRequest(req, res) {
     return;
   }
 
-  if (req.method === 'POST' && (u.pathname === '/transfer' || u.pathname === '/api/cloud-transfer')) {
+  if (req.method === 'POST' && (u.pathname === '/transfer' || u.pathname === '/api/cloud-transfer' || u.pathname === '/api/cloud-transfer-mv')) {
     const clientIp = getClientIp(req);
     const adminKey = req.headers['x-admin-key'] || '';
     const reqIsEn = String(u.searchParams.get('lang') || req.headers['accept-language'] || '').toLowerCase().startsWith('en');
@@ -4126,6 +4472,12 @@ async function handleRequest(req, res) {
     const allowLocalOutput = isDirectLoopback(req) || isValidAdminKey(adminKey);
     // 本次请求所属的北京日期桶：所有退款都带上它，跨天退款自动丢弃（不污染新一天额度）
     const reqDateStr = beijingDateStr();
+
+    // MV 云转存 / 本地直出专用分发（/api/cloud-transfer-mv 或 mediaType==='mv'，天然穿透 Caddy /api/cloud-transfer*）
+    if (u.pathname === '/api/cloud-transfer-mv' || body.mediaType === 'mv') {
+      await handleMvTransferRequest(req, res, body, { u, clientIp, adminKey, isEn, privileged, allowLocalOutput, reqDateStr });
+      return;
+    }
 
     // 1. 强校验 batchId 与 outputDir / noUpload 权限边界
     const hasBatchId = body.batchId !== undefined && body.batchId !== null && body.batchId !== '';
@@ -4459,6 +4811,8 @@ function isCleanableTmpEntry(entry) {
     entry.startsWith('am_wp_') ||
     entry.startsWith('am_xfer_') ||
     entry.startsWith('am_single_') ||
+    entry.startsWith('am_mv_') ||
+    entry.startsWith('am_tg_mv_') ||
     // 临时歌词文件：原先无任何清理逻辑，会长期堆积
     entry.startsWith('am_lyr_only_') ||
     entry.startsWith('am_lyr_fix_');
@@ -4565,7 +4919,8 @@ export {
   rememberBatchOwner,
   isBatchOwnedByClient,
   isCleanableTmpEntry,
-  isDiskGuardCleanable
+  isDiskGuardCleanable,
+  processMvTransfer
 };
 
 if (process.env.AM_CLOUD_NO_LISTEN !== '1') {

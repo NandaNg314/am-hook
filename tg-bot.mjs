@@ -33,6 +33,7 @@ import crypto from 'node:crypto';
 import { execSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import gofileUploader from './utils/gofileUploader.js';
+import { parseMvMaster, buildMvPresets } from './utils/mvTransfer.mjs';
 import { MEDIA_CARD_WIDGET_HTML, encodeWidgetState } from './utils/tgWidgets.mjs';
 
 const { createZipArchive } = gofileUploader;
@@ -65,8 +66,10 @@ const TG_API_BASE = process.env.TG_API_BASE || 'http://127.0.0.1:8081'; // 官�
 const OWNER_USER_ID = String(process.env.OWNER_USER_ID || '');   // 作者专属账号 ID (由环境变量指定)
 const AUTHORIZED_GROUP_ID = String(process.env.AUTHORIZED_GROUP_ID || ''); // 唯一授权归档群组 ID
 const CLOUD_API = process.env.CLOUD_API || 'http://127.0.0.1:31409/api/cloud-transfer';
+const CLOUD_MV_API = process.env.CLOUD_MV_API || CLOUD_API.replace(/\/api\/cloud-transfer\/?$/, '/api/cloud-transfer-mv');
 const QUEUE_API = process.env.QUEUE_API || 'http://127.0.0.1:31409/api/queue-status';
 const HOOK_BASE = process.env.HOOK_BASE || 'http://127.0.0.1:31408';
+const WRAPPER_BASE = (process.env.WRAPPER_BASE || process.env.WRAPPER_URL || 'http://127.0.0.1:12340').replace(/\/+$/, '');
 const DB_FILE = path.join(__dirname, 'tg_bot_db.json');
 
 // ==================== 繁简转换与华语艺人字典 ====================
@@ -591,10 +594,12 @@ const I18N = {
 • <b>单曲链接：</b> <code>https://music.apple.com/cn/album/晴天/1468058165?i=1468058171</code>
 • <b>专辑链接：</b> <code>https://music.apple.com/cn/album/叶惠美/1468058165</code>
 • <b>歌单链接：</b> <code>https://music.apple.com/us/playlist/top-100-global/pl.d25f5d1181894928af76c85c967f8f31</code>
+• <b>MV 链接：</b> <code>https://music.apple.com/us/music-video/born-again/1794822079</code>
 • <b>纯歌曲ID：</b> <code>1468058171</code>
 
 ⚡ <b>核心功能亮点：</b>
 • <b>全专辑 / 歌单下载：</b> 普通用户支持单曲、整张专辑与整张歌单下载（共享每日 200 首配额）
+• <b>高清 MV 直发 / 云转存：</b> 支持解析多分辨率 MV（最高 4K / 1080p），一键直发 TG 原生视频或转存 Gofile 网盘
 • <b>多选勾选下载：</b> 专辑/歌单曲目可勾选多首批量下载，已缓存曲目自动秒传跳过（不扣配额）
 • <b>艺人全辑批量：</b> 一键勾选下载歌手名下全部专辑（计入每日额度；额度内直接下载，超额才需站长审批）
 • <b>智能语言标签：</b> 中文模式自动为华语歌曲写入简体中文标签（欧美/古典歌手保持英文原名）；英文模式全英文标签
@@ -608,7 +613,8 @@ Welcome to Apple Music Hi-Fi Downloader!
     langSwitched: '✅ 语言已成功切换为：<b>简体中文</b> 🇨🇳（音乐标签将对华语曲目使用简体中文）',
     resolvingSong: '🔍 <b>正在解析单曲元数据...</b>',
     resolvingAlbum: '🔍 <b>正在解析整张专辑曲目列表...</b>',
-    invalidUrl: '💡 请发送有效的 Apple Music 单曲、专辑、歌单或艺人链接（支持直接粘贴手机端分享文本或纯数字歌曲 ID）。',
+    resolvingMv: '🎬 <b>正在解析 MV 元数据与可用清晰度...</b>',
+    invalidUrl: '💡 请发送有效的 Apple Music 单曲、专辑、歌单、MV 或艺人链接（支持直接粘贴手机端分享文本或纯数字歌曲 ID）。',
     tooFrequent: (sec) => `⏳ <b>操作太频繁啦！</b>\n请稍候 <code>${sec}</code> 秒后再发送新任务。（系统设置 5 秒安全间隔保护）`,
     groupTip: '💡 <b>群聊仅作为音乐档案库浏览。</b>\n请私聊我发送歌曲或专辑链接进行点歌转存哦！'
   },
@@ -622,10 +628,12 @@ Send me any Apple Music song, album, playlist, or artist link, for example:
 • <b>Song link:</b> <code>https://music.apple.com/us/album/cruel-summer/1468058165?i=1468058171</code>
 • <b>Album link:</b> <code>https://music.apple.com/us/album/lover/1468058165</code>
 • <b>Playlist link:</b> <code>https://music.apple.com/us/playlist/top-100-global/pl.d25f5d1181894928af76c85c967f8f31</code>
+• <b>MV link:</b> <code>https://music.apple.com/us/music-video/born-again/1794822079</code>
 • <b>Track ID:</b> <code>1468058171</code>
 
 ⚡ <b>Highlights:</b>
 • <b>Songs, Albums & Playlists:</b> Download single tracks, full albums, or playlists (200 tracks/day free quota; cached items are free!)
+• <b>Music Videos (up to 4K):</b> Send any MV link to download directly as native Telegram video or save to Gofile
 • <b>Multi-Select Download:</b> Tick specific tracks to batch download; archived items are delivered instantly
 • <b>English Audio Tags:</b> In English mode, all <code>.m4a</code> metadata tags and filenames are written in English
 • <b>Lossless Quality:</b> ALAC Lossless / Hi-Res / Dolby Atmos / AAC
@@ -639,7 +647,8 @@ Send me any Apple Music song, album, playlist, or artist link, for example:
     langSwitched: '✅ Language switched to: <b>English</b> 🇬🇧 (Audio metadata tags & filenames will now use English)',
     resolvingSong: '🔍 <b>Resolving track metadata...</b>',
     resolvingAlbum: '🔍 <b>Resolving album tracks...</b>',
-    invalidUrl: '💡 Please send a valid Apple Music song, album, playlist, or artist link (or a numeric track ID).',
+    resolvingMv: '🎬 <b>Resolving music video metadata & qualities...</b>',
+    invalidUrl: '💡 Please send a valid Apple Music song, album, playlist, MV, or artist link (or a numeric track ID).',
     tooFrequent: (sec) => `⏳ <b>Too fast!</b>\nPlease wait <code>${sec}</code> seconds before sending another request.`,
     groupTip: '💡 <b>This group is an archive channel.</b>\nPlease send me a private message to download songs!'
   }
@@ -2830,7 +2839,17 @@ function parseAppleMusicUrl(text) {
     };
   }
 
-  // 6. 歌手/艺人主页链接: /artist/.../417697487 或 /artist/417697487
+  // 6. 音乐视频链接: /music-video/.../1794822079 或 /music-video/1794822079
+  const mvMatch = str.match(/music\.apple\.com\/(?:([a-z]{2})\/)?music-video\/(?:[^/?#\s]+\/)?(\d+)/i);
+  if (mvMatch) {
+    return {
+      type: 'mv',
+      storefront: mvMatch[1] || 'hk',
+      mvId: mvMatch[2]
+    };
+  }
+
+  // 7. 歌手/艺人主页链接: /artist/.../417697487 或 /artist/417697487
   const artistMatch = str.match(/music\.apple\.com\/(?:([a-z]{2})\/)?artist\/(?:[^/?#\s]+\/)?(\d+)/i);
   if (artistMatch) {
     return {
@@ -2841,6 +2860,399 @@ function parseAppleMusicUrl(text) {
   }
 
   return null;
+}
+
+// ==================== Music Video (MV) 解析、卡片与转存引擎 ====================
+function buildMvCacheKey(mvId, presetKey, delivery, isEn) {
+  const safePreset = String(presetKey || '1080p').toLowerCase().replace(/[^a-z0-9_-]/g, '');
+  const safeDelivery = delivery === 'gofile' ? 'gofile' : 'tg';
+  return `mv_${mvId}_${safePreset}_${safeDelivery}${isEn ? '_en' : ''}`;
+}
+
+async function fetchMvDetails(mvId, storefront = 'hk', userLang = 'zh') {
+  const isEn = userLang === 'en';
+  const origSf = String(storefront || 'hk').toLowerCase();
+  const sfs = isEn
+    ? [...new Set(['us', origSf, 'gb', 'hk', 'tw', 'cn', 'tr'])]
+    : [...new Set(['tr', origSf, 'cn', 'hk', 'tw', 'us'])];
+
+  let meta = {
+    mvId: String(mvId),
+    storefront: origSf,
+    title: `MV ${mvId}`,
+    artist: 'Apple Music',
+    album: '',
+    date: '',
+    genre: '',
+    durationSec: 0,
+    coverUrl: ''
+  };
+
+  const hasHan = (s) => /[\u4e00-\u9fa5]/.test(s || '');
+  const catalogPromise = (async () => {
+    for (const sf of sfs) {
+      try {
+        const langTag = catalogLangFor(sf, isEn);
+        const r = await fetch(`${HOOK_BASE}/amp/v1/catalog/${sf}/music-videos/${encodeURIComponent(String(mvId))}?l=${langTag}`, {
+          signal: AbortSignal.timeout(5000)
+        });
+        if (!r.ok) continue;
+        const j = await r.json().catch(() => null);
+        const attr = j?.data?.[0]?.attributes;
+        if (!attr) continue;
+        const rawTitle = attr.name || meta.title;
+        const rawArtist = attr.artistName || meta.artist;
+        meta.title = isEn ? rawTitle : (hasHan(rawTitle) ? toSimplifiedChinese(rawTitle) : rawTitle);
+        meta.artist = normalizeArtistName(isEn ? rawArtist : (hasHan(rawArtist) ? toSimplifiedChinese(rawArtist) : rawArtist), isEn);
+        if (attr.albumName) meta.album = isEn ? attr.albumName : (hasHan(attr.albumName) ? toSimplifiedChinese(attr.albumName) : attr.albumName);
+        if (attr.releaseDate) meta.date = String(attr.releaseDate).slice(0, 10);
+        if (Array.isArray(attr.genreNames) && attr.genreNames.length) {
+          const g = attr.genreNames[0];
+          meta.genre = isEn ? g : (hasHan(g) ? toSimplifiedChinese(g) : g);
+        }
+        if (attr.durationInMillis) meta.durationSec = Math.round(Number(attr.durationInMillis) / 1000);
+        if (attr.artwork?.url) {
+          meta.coverUrl = String(attr.artwork.url).replace('{w}', '1200').replace('{h}', '1200').replace('{c}', 'bb').replace('{f}', 'jpg');
+        }
+        if (!isEn || (!hasHan(meta.title) && !hasHan(meta.artist))) break;
+      } catch {}
+    }
+  })();
+
+  const parsePromise = (async () => {
+    const r = await fetch(`${HOOK_BASE}/parse/mv/${encodeURIComponent(String(mvId))}`, {
+      signal: AbortSignal.timeout(25000)
+    });
+    const j = await r.json().catch(() => null);
+    if (!r.ok || !j || j.code !== 0 || !j.data?.masterBody) {
+      throw new Error(j?.msg || (isEn ? `MV unavailable in account region (HTTP ${r.status})` : `当前账号地区暂无该 MV 资源 (HTTP ${r.status})`));
+    }
+    const master = parseMvMaster(j.data.masterBody, j.data.masterUrl);
+    const presets = buildMvPresets(master).slice(0, 5);
+    if (!presets.length) {
+      throw new Error(isEn ? 'No playable video streams found in MV manifest' : '未在 MV 清单中解析到可用视频流');
+    }
+    return { masterUrl: j.data.masterUrl, presets };
+  })();
+
+  const [, parsed] = await Promise.all([catalogPromise, parsePromise]);
+  return { ...meta, presets: parsed.presets };
+}
+
+function buildMvCard(mvData, userLang = 'zh') {
+  const isEn = userLang === 'en';
+  const durMin = mvData.durationSec > 0
+    ? `${Math.floor(mvData.durationSec / 60)}:${String(mvData.durationSec % 60).padStart(2, '0')}`
+    : '';
+  const metaLine = [mvData.date ? mvData.date.slice(0, 4) : '', mvData.genre, durMin].filter(Boolean).join(' · ');
+  const text = isEn
+    ? `🎬 <b>${escapeHtml(mvData.title)}</b>\n👤 ${escapeHtml(mvData.artist)}${metaLine ? `\n🏷 ${escapeHtml(metaLine)}` : ''}\n\nChoose a resolution below — send natively to Telegram (up to 2GB) or save to Gofile:`
+    : `🎬 <b>${escapeHtml(mvData.title)}</b>\n👤 ${escapeHtml(mvData.artist)}${metaLine ? `\n🏷 ${escapeHtml(metaLine)}` : ''}\n\n请选择下方清晰度：左侧直发 Telegram 原生高清视频（最高 2GB），右侧云端转存 Gofile 网盘：`;
+
+  const kb = [];
+  for (let i = 0; i < mvData.presets.length; i++) {
+    const p = mvData.presets[i];
+    const tgKey = buildMvCacheKey(mvData.mvId, p.key, 'tg', isEn);
+    const hasTgCache = Boolean(db.get(tgKey)?.groupMsgId);
+    const label = p.label || (p.height >= 2160 ? '4K' : `${p.height}p`);
+    kb.push([
+      {
+        text: `${hasTgCache ? '⚡' : '🎬'} ${label} · ${isEn ? 'TG Video' : '直发 TG'}`,
+        callback_data: `mv_dl:tg:${i}`
+      },
+      {
+        text: `☁️ ${label} · Gofile`,
+        callback_data: `mv_dl:gofile:${i}`
+      }
+    ]);
+  }
+  return { text, reply_markup: { inline_keyboard: kb } };
+}
+
+async function sendMvCardMessage({ chatId, loadingMessageId, mvData, userLang }) {
+  const card = buildMvCard(mvData, userLang);
+  let targetMsgId = loadingMessageId;
+  if (mvData.coverUrl) {
+    try {
+      const photoMsg = await tgCall('sendPhoto', {
+        chat_id: chatId,
+        photo: mvData.coverUrl,
+        caption: card.text,
+        parse_mode: 'HTML',
+        reply_markup: card.reply_markup
+      });
+      targetMsgId = photoMsg.message_id;
+      if (loadingMessageId) {
+        try { await tgCall('deleteMessage', { chat_id: chatId, message_id: loadingMessageId }); } catch {}
+      }
+    } catch {
+      await tgCall('editMessageText', {
+        chat_id: chatId,
+        message_id: loadingMessageId,
+        text: card.text,
+        parse_mode: 'HTML',
+        reply_markup: card.reply_markup
+      });
+    }
+  } else {
+    await tgCall('editMessageText', {
+      chat_id: chatId,
+      message_id: loadingMessageId,
+      text: card.text,
+      parse_mode: 'HTML',
+      reply_markup: card.reply_markup
+    });
+  }
+  userSessions.set(`${chatId}_${targetMsgId}`, {
+    isMv: true,
+    mvData,
+    lang: userLang,
+    createdAt: Date.now()
+  });
+}
+
+async function handleMvDownload({ chatId, userId, isOwner, mvData, presetIdx, delivery, userLang, userName = '' }) {
+  const isEn = userLang === 'en';
+  const preset = mvData?.presets?.[presetIdx];
+  if (!preset) return;
+  const specLabel = preset.spec || preset.label || `${preset.height || 1080}p`;
+  const cacheKey = buildMvCacheKey(mvData.mvId, preset.key, delivery, isEn);
+
+  // 1. 命中归档群缓存秒传（TG 直发免排队、免扣配额）
+  if (delivery === 'tg') {
+    const cached = db.get(cacheKey);
+    if (cached?.groupMsgId && AUTHORIZED_GROUP_ID) {
+      const waitMsg = await tgCall('sendMessage', {
+        chat_id: chatId,
+        text: isEn
+          ? `⚡ <b>Archived MV matched, sending instantly...</b>\n🎬 ${escapeHtml(mvData.title)} [${escapeHtml(specLabel)}]`
+          : `⚡ <b>命中已归档 MV，正在秒速直发...</b>\n🎬 ${escapeHtml(mvData.title)} [${escapeHtml(specLabel)}]`,
+        parse_mode: 'HTML'
+      });
+      try {
+        await tgCall('copyMessage', {
+          chat_id: chatId,
+          from_chat_id: AUTHORIZED_GROUP_ID,
+          message_id: cached.groupMsgId
+        });
+        try { await tgCall('deleteMessage', { chat_id: chatId, message_id: waitMsg.message_id }); } catch {}
+        return;
+      } catch (copyErr) {
+        console.warn(`[TG-MV] 归档秒传失败，回退重新封装: ${copyErr.message}`);
+        try { await tgCall('deleteMessage', { chat_id: chatId, message_id: waitMsg.message_id }); } catch {}
+      }
+    }
+  }
+
+  // 2. 每日配额原子预扣（按 1 曲目计费，失败自动退还）
+  const mvQuota = createQuotaReservation(chatId, 1);
+  if (!mvQuota.ok) {
+    await tgCall('sendMessage', {
+      chat_id: chatId,
+      text: isEn
+        ? `🚫 <b>Daily quota reached</b> (${mvQuota.current}/${mvQuota.max}). Cached items remain free!`
+        : `🚫 <b>今日配额已用完</b>（${mvQuota.current}/${mvQuota.max}），命中缓存的资源仍可免费秒传。`,
+      parse_mode: 'HTML'
+    });
+    return;
+  }
+
+  const statusMsg = await tgCall('sendMessage', {
+    chat_id: chatId,
+    text: isEn
+      ? `⏳ <b>Queued MV transfer...</b>\n🎬 ${escapeHtml(mvData.artist)} - ${escapeHtml(mvData.title)} [${escapeHtml(specLabel)}]`
+      : `⏳ <b>MV 任务已入队等待处理...</b>\n🎬 ${escapeHtml(mvData.artist)} - ${escapeHtml(mvData.title)} [${escapeHtml(specLabel)}]`,
+    parse_mode: 'HTML'
+  });
+
+  let succeeded = false;
+  let tmpCleanupDir = null;
+  const tStart = Date.now();
+  try {
+    await botTaskQueue.enqueue(
+      { chatId, messageId: statusMsg.message_id, type: 'mv', name: `MV ${mvData.title}` },
+      async () => {
+      await tgCall('editMessageText', {
+        chat_id: chatId,
+        message_id: statusMsg.message_id,
+        text: delivery === 'gofile'
+          ? (isEn
+              ? `☁️ <b>Decrypting, muxing & uploading MV to Gofile...</b>\n🎬 ${escapeHtml(mvData.artist)} - ${escapeHtml(mvData.title)} [${escapeHtml(specLabel)}]`
+              : `☁️ <b>正在云端解密封装并直传 Gofile...</b>\n🎬 ${escapeHtml(mvData.artist)} - ${escapeHtml(mvData.title)} [${escapeHtml(specLabel)}]`)
+          : (isEn
+              ? `🎬 <b>Decrypting & muxing MV (${escapeHtml(specLabel)})...</b>\n${escapeHtml(mvData.artist)} - ${escapeHtml(mvData.title)}`
+              : `🎬 <b>正在高速解密并封装 MV (${escapeHtml(specLabel)})...</b>\n${escapeHtml(mvData.artist)} - ${escapeHtml(mvData.title)}`),
+        parse_mode: 'HTML'
+      }).catch(() => {});
+
+      const resp = await fetch(CLOUD_MV_API, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mediaType: 'mv',
+          adamId: mvData.mvId,
+          videoUrl: preset.videoUrl,
+          audioUrl: preset.audioUrl || undefined,
+          quality: preset.key || '1080p',
+          lang: isEn ? 'en' : 'zh',
+          noUpload: delivery === 'tg',
+          makeThumb: delivery === 'tg',
+          meta: {
+            title: mvData.title,
+            artist: mvData.artist,
+            album: mvData.album || '',
+            date: mvData.date || '',
+            genre: mvData.genre || '',
+            coverUrl: mvData.coverUrl || ''
+          }
+        }),
+        signal: AbortSignal.timeout(600000)
+      });
+      const json = await resp.json().catch(() => ({}));
+      if (!resp.ok || json.status !== 'ok' || !json.data) {
+        throw new Error(json.error || `MV transfer failed (HTTP ${resp.status})`);
+      }
+      const resData = json.data;
+      const elapsedSec = ((Date.now() - tStart) / 1000).toFixed(1);
+      const sizeMb = ((resData.size || 0) / 1048576).toFixed(1);
+
+      if (delivery === 'gofile') {
+        const dlUrl = resData.downloadPage;
+        if (!dlUrl) throw new Error('Gofile returned empty downloadPage');
+        succeeded = true;
+        await tgCall('editMessageText', {
+          chat_id: chatId,
+          message_id: statusMsg.message_id,
+          text: isEn
+            ? `✅ <b>MV Cloud Transfer Complete!</b>\n\n🎬 <b>${escapeHtml(mvData.artist)} - ${escapeHtml(mvData.title)}</b>\n📐 ${escapeHtml(resData.spec || specLabel)} · ${sizeMb} MB · ${elapsedSec}s\n🔗 <a href="${escapeHtml(dlUrl)}">${escapeHtml(dlUrl)}</a>`
+            : `✅ <b>MV 云端转存完成！</b>\n\n🎬 <b>${escapeHtml(mvData.artist)} - ${escapeHtml(mvData.title)}</b>\n📐 ${escapeHtml(resData.spec || specLabel)} · ${sizeMb} MB · 耗时 ${elapsedSec}s\n🔗 <a href="${escapeHtml(dlUrl)}">${escapeHtml(dlUrl)}</a>`,
+          parse_mode: 'HTML',
+          disable_web_page_preview: true
+        });
+        notifyOwnerGofileDone({
+          chatId,
+          userName,
+          albumName: `[MV] ${mvData.title} [${resData.spec || specLabel}]`,
+          artistName: mvData.artist,
+          url: dlUrl,
+          tracks: 1,
+          sizeMb,
+          elapsedSec
+        }).catch(() => {});
+        return;
+      }
+
+      // TG 本地直发模式
+      const filePath = resData.filePath;
+      const thumbPath = resData.thumbPath || null;
+      if (!filePath || !fs.existsSync(filePath)) throw new Error('MV file missing after mux');
+      const parentDir = path.dirname(filePath);
+      if (path.basename(parentDir).startsWith('am_tg_mv_')) {
+        tmpCleanupDir = parentDir;
+      }
+
+      // 超 2GB 自动降级 Gofile
+      if (resData.size > TG_MAX_FILE_BYTES) {
+        await tgCall('editMessageText', {
+          chat_id: chatId,
+          message_id: statusMsg.message_id,
+          text: isEn
+            ? `⚠️ MV is ${sizeMb} MB (>2GB TG limit), uploading to Gofile instead...`
+            : `⚠️ 该 MV 体积 ${sizeMb} MB 超过 Telegram 2GB 上限，正自动转存至 Gofile...`,
+          parse_mode: 'HTML'
+        }).catch(() => {});
+        const up = await uploadLocalFileToGofile(filePath, resData.fileName);
+        succeeded = true;
+        await tgCall('editMessageText', {
+          chat_id: chatId,
+          message_id: statusMsg.message_id,
+          text: isEn
+            ? `✅ <b>MV Uploaded to Gofile (>2GB auto-fallback)</b>\n🎬 ${escapeHtml(mvData.artist)} - ${escapeHtml(mvData.title)} [${escapeHtml(resData.spec || specLabel)}]\n📦 ${sizeMb} MB\n🔗 <a href="${escapeHtml(up.downloadPage)}">${escapeHtml(up.downloadPage)}</a>`
+            : `✅ <b>MV 已自动转存至 Gofile（超 2GB 兜底）</b>\n🎬 ${escapeHtml(mvData.artist)} - ${escapeHtml(mvData.title)} [${escapeHtml(resData.spec || specLabel)}]\n📦 ${sizeMb} MB\n🔗 <a href="${escapeHtml(up.downloadPage)}">${escapeHtml(up.downloadPage)}</a>`,
+          parse_mode: 'HTML',
+          disable_web_page_preview: true
+        });
+        return;
+      }
+
+      await tgCall('editMessageText', {
+        chat_id: chatId,
+        message_id: statusMsg.message_id,
+        text: isEn
+          ? `📤 <b>Sending native video to Telegram (${sizeMb} MB)...</b>\n🎬 ${escapeHtml(mvData.artist)} - ${escapeHtml(mvData.title)} [${escapeHtml(resData.spec || specLabel)}]`
+          : `📤 <b>封装完成 (${sizeMb} MB)，正在专线直发 Telegram 视频...</b>\n🎬 ${escapeHtml(mvData.artist)} - ${escapeHtml(mvData.title)} [${escapeHtml(resData.spec || specLabel)}]`,
+        parse_mode: 'HTML'
+      }).catch(() => {});
+
+      const artistTag = sanitizeHashtag(mvData.artist);
+      const caption = `🎬 <b>${escapeHtml(mvData.title)}</b>\n👤 ${escapeHtml(mvData.artist)}\n📐 <code>${escapeHtml(resData.spec || specLabel)}</code> · <code>${sizeMb} MB</code>${artistTag ? `\n#${artistTag} #MV` : '\n#MV'}`;
+      const videoFields = {
+        caption,
+        parse_mode: 'HTML',
+        supports_streaming: true,
+        ...(resData.width ? { width: Math.round(resData.width) } : {}),
+        ...(resData.height ? { height: Math.round(resData.height) } : {}),
+        ...(resData.duration ? { duration: Math.round(resData.duration) } : {}),
+        ...(thumbPath && fs.existsSync(thumbPath) ? { thumbnailPath: thumbPath } : {})
+      };
+
+      let groupMsgId = null;
+      if (AUTHORIZED_GROUP_ID) {
+        try {
+          const grpSent = await tgSendFile('sendVideo', 'video', filePath, resData.fileName, {
+            ...videoFields,
+            chat_id: AUTHORIZED_GROUP_ID
+          });
+          groupMsgId = grpSent?.message_id || null;
+          if (groupMsgId) {
+            db.set(cacheKey, {
+              type: 'mv',
+              mvId: mvData.mvId,
+              title: mvData.title,
+              artist: mvData.artist,
+              spec: resData.spec || specLabel,
+              size: resData.size,
+              groupMsgId,
+              cachedAt: Date.now()
+            });
+          }
+        } catch (grpErr) {
+          console.warn(`[TG-MV] 归档群入库失败，改为直接发送给用户: ${grpErr.message}`);
+        }
+      }
+
+      if (groupMsgId && String(chatId) !== String(AUTHORIZED_GROUP_ID)) {
+        await tgCall('copyMessage', {
+          chat_id: chatId,
+          from_chat_id: AUTHORIZED_GROUP_ID,
+          message_id: groupMsgId
+        });
+      } else if (!groupMsgId) {
+        await tgSendFile('sendVideo', 'video', filePath, resData.fileName, {
+          ...videoFields,
+          chat_id: chatId
+        });
+      }
+
+      succeeded = true;
+      try { await tgCall('deleteMessage', { chat_id: chatId, message_id: statusMsg.message_id }); } catch {}
+    });
+  } catch (err) {
+    console.error(`[TG-MV] 处理失败 (${mvData.mvId}):`, err.message);
+    await tgCall('editMessageText', {
+      chat_id: chatId,
+      message_id: statusMsg.message_id,
+      text: isEn
+        ? `❌ <b>MV transfer failed:</b> ${escapeHtml(err.message)}`
+        : `❌ <b>MV 转存失败：</b> ${escapeHtml(err.message)}`,
+      parse_mode: 'HTML'
+    }).catch(() => {});
+  } finally {
+    settleQuotaReservation(mvQuota.reservationId, succeeded ? 1 : 0);
+    if (tmpCleanupDir) {
+      try { fs.rmSync(tmpCleanupDir, { recursive: true, force: true }); } catch {}
+    }
+  }
 }
 
 function catalogLangFor(sf, isEn = false) {
@@ -8306,19 +8718,29 @@ ${quotaText}
           results.push(`• <code>am-hook (Web :31408)</code>: ❌ 无法连接 (${e.message})`);
         }
 
-        // 探测 Widevine CDM 12340
+        // 探测密钥后端 (动态读取 WRAPPER_BASE / WRAPPER_URL，兼容 Hiro 与 wrapper-lite)
+        const wrapperPort = (() => {
+          try { const u = new URL(WRAPPER_BASE); return u.port || (u.protocol === 'https:' ? '443' : '80'); } catch { return '?'; }
+        })();
         const t1 = performance.now();
         try {
-          const res = await fetch('http://127.0.0.1:12340/status', { signal: AbortSignal.timeout(3000) });
+          const res = await fetch(`${WRAPPER_BASE}/status`, { signal: AbortSignal.timeout(3000) });
           const ms = Math.round(performance.now() - t1);
-          results.push(`• <code>Widevine CDM (:12340)</code>: ${res.ok ? '✅ 密钥协商正常' : '⚠️ HTTP ' + res.status} (${ms}ms)`);
+          const doc = await res.json().catch(() => null);
+          const backend = doc?.data?.backend || '';
+          const regions = Array.isArray(doc?.data?.regions) ? doc.data.regions.map((r) => String(r).toUpperCase()).join(',') : '';
+          const label = backend === 'hiro' ? `Hiro 密钥后端 (:${wrapperPort})` : `CDM 密钥后端 (:${wrapperPort})`;
+          const okText = res.ok && doc?.code === 0
+            ? `✅ ${backend === 'hiro' ? '原生密钥协商正常' : '密钥协商正常'}${regions ? ` [${regions}]` : ''}`
+            : `⚠️ HTTP ${res.status}`;
+          results.push(`• <code>${label}</code>: ${okText} (${ms}ms)`);
         } catch {
-          // 部分 wrapper-lite 仅响应根路径
+          // 兼容部分后端仅响应根路径
           try {
-            await fetch('http://127.0.0.1:12340/', { signal: AbortSignal.timeout(2000) });
-            results.push(`• <code>Widevine CDM (:12340)</code>: ✅ 端口响应正常`);
+            await fetch(`${WRAPPER_BASE}/`, { signal: AbortSignal.timeout(2000) });
+            results.push(`• <code>CDM 密钥后端 (:${wrapperPort})</code>: ✅ 端口响应正常`);
           } catch (e) {
-            results.push(`• <code>Widevine CDM (:12340)</code>: ❌ 无法连接 (${e.message})`);
+            results.push(`• <code>CDM 密钥后端 (:${wrapperPort})</code>: ❌ 无法连接 (${e.message})`);
           }
         }
 
@@ -8454,16 +8876,17 @@ ${quotaText}
           parse_mode: 'HTML'
         });
         try {
-          // 优先在土区目录搜索（确保返回的曲目/专辑 ID 100% 兼容土区解密账号）
-          const searchRes = await fetch(`${HOOK_BASE}/amp/v1/catalog/tr/search?term=${encodeURIComponent(text)}&types=songs,albums,artists&limit=5&l=en-GB`, {
+          // 优先在土区目录搜索（确保返回的曲目/专辑/MV ID 100% 兼容土区解密账号）
+          const searchRes = await fetch(`${HOOK_BASE}/amp/v1/catalog/tr/search?term=${encodeURIComponent(text)}&types=songs,albums,artists,music-videos&limit=5&l=en-GB`, {
             signal: AbortSignal.timeout(6000)
           });
           const searchJson = searchRes.ok ? await searchRes.json() : {};
           const songs = searchJson.results?.songs?.data || [];
           const albums = searchJson.results?.albums?.data || [];
           const artists = searchJson.results?.artists?.data || [];
+          const mvs = searchJson.results?.['music-videos']?.data || [];
 
-          if (songs.length || albums.length || artists.length) {
+          if (songs.length || albums.length || artists.length || mvs.length) {
             const kb = [];
             for (const s of songs.slice(0, 5)) {
               const sName = isEn ? (s.attributes?.name || 'Track') : toSimplifiedChinese(s.attributes?.name || 'Track');
@@ -8476,6 +8899,12 @@ ${quotaText}
               const aArt = normalizeArtistName(al.attributes?.artistName || '', isEn);
               const label = `💿 ${aName} - ${aArt}`;
               kb.push([{ text: label.length > 42 ? label.slice(0, 40) + '..' : label, callback_data: `art_album:${al.id}` }]);
+            }
+            for (const mv of mvs.slice(0, 2)) {
+              const mName = isEn ? (mv.attributes?.name || 'MV') : toSimplifiedChinese(mv.attributes?.name || 'MV');
+              const mArt = normalizeArtistName(mv.attributes?.artistName || '', isEn);
+              const label = `🎬 [MV] ${mName} - ${mArt}`;
+              kb.push([{ text: label.length > 42 ? label.slice(0, 40) + '..' : label, callback_data: `mv_pick:${mv.id}` }]);
             }
             for (const ar of artists.slice(0, 2)) {
               const arName = normalizeArtistName(ar.attributes?.name || 'Artist', isEn);
@@ -8511,6 +8940,26 @@ ${quotaText}
         text: t.invalidUrl || '💡 请发送有效的 Apple Music 单曲或专辑链接 (如包含 <code>?i=</code> 的歌曲链接或纯数字歌曲 ID)。',
         parse_mode: 'HTML'
       });
+      return;
+    }
+
+    // MV 音乐视频流程
+    if (parsed.type === 'mv') {
+      const loadingMsg = await tgCall('sendMessage', {
+        chat_id: chatId,
+        text: t.resolvingMv || (isEn ? '🎬 <b>Resolving music video...</b>' : '🎬 <b>正在解析 MV 元数据与可用清晰度...</b>'),
+        parse_mode: 'HTML'
+      });
+      try {
+        const mvData = await fetchMvDetails(parsed.mvId, parsed.storefront, userLang);
+        await sendMvCardMessage({ chatId, loadingMessageId: loadingMsg.message_id, mvData, userLang });
+      } catch (e) {
+        await tgCall('editMessageText', {
+          chat_id: chatId,
+          message_id: loadingMsg.message_id,
+          text: `❌ ${isEn ? 'Failed to resolve MV' : '解析 MV 失败'}: ${escapeHtml(e.message)}`
+        });
+      }
       return;
     }
 
@@ -9510,6 +9959,58 @@ ${quotaText}
           text: `❌ ${isEn ? 'Failed to load album' : '加载专辑失败'}: ${escapeHtml(err.message)}`
         });
       }
+      return;
+    }
+
+    if (data.startsWith('mv_pick:')) {
+      const mvId = data.split(':')[1];
+      await tgCall('answerCallbackQuery', { callback_query_id: cb.id });
+      const loadingMsg = await tgCall('sendMessage', {
+        chat_id: chatId,
+        text: isEn ? '🎬 <b>Resolving music video...</b>' : '🎬 <b>正在解析所选 MV 元数据与清晰度...</b>',
+        parse_mode: 'HTML'
+      });
+      try {
+        const mvData = await fetchMvDetails(mvId, 'tr', userLang);
+        await sendMvCardMessage({ chatId, loadingMessageId: loadingMsg.message_id, mvData, userLang });
+      } catch (err) {
+        await tgCall('editMessageText', {
+          chat_id: chatId,
+          message_id: loadingMsg.message_id,
+          text: `❌ ${isEn ? 'Failed to resolve MV' : '解析 MV 失败'}: ${escapeHtml(err.message)}`
+        });
+      }
+      return;
+    }
+
+    if (data.startsWith('mv_dl:')) {
+      const [, deliveryRaw, idxRaw] = data.split(':');
+      const delivery = deliveryRaw === 'gofile' ? 'gofile' : 'tg';
+      const presetIdx = parseInt(idxRaw, 10);
+      if (!session?.isMv || !session.mvData) {
+        await tgCall('answerCallbackQuery', {
+          callback_query_id: cb.id,
+          text: isEn ? 'Session expired. Please resend the MV link.' : '面板已过期，请重新发送 MV 链接。',
+          show_alert: true
+        });
+        return;
+      }
+      await tgCall('answerCallbackQuery', {
+        callback_query_id: cb.id,
+        text: isEn ? 'Starting MV task...' : '已加入 MV 处理队列'
+      });
+      const fromId = cb.from?.id || chatId;
+      const userName = cb.from?.username ? `@${cb.from.username}` : (cb.from?.first_name || String(fromId));
+      void handleMvDownload({
+        chatId,
+        userId: fromId,
+        isOwner,
+        mvData: session.mvData,
+        presetIdx,
+        delivery,
+        userLang,
+        userName
+      });
       return;
     }
 

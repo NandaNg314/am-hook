@@ -125,9 +125,20 @@
 
 /* 底部操作坞 */
 .mv-dock { padding: 16px 20px 18px; border-top: 1px solid var(--line); background: color-mix(in srgb, var(--surface-2) 70%, transparent); }
-.mv-actions { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 8px; }
+.mv-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.mv-actions .mv-play-btn { grid-column: 1 / -1; }
 .mv-actions .btn { min-width: 0; padding-inline: 12px; border-radius: 11px; }
-.mv-actions .btn span { overflow: hidden; text-overflow: ellipsis; }
+.mv-actions .btn span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mv-cloud-result {
+  margin-top: 12px; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px;
+  border: 1px solid var(--line); border-radius: 12px; background: var(--surface);
+}
+.mv-cloud-result[hidden] { display: none; }
+.mv-cloud-meta { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.mv-cloud-meta strong { font-size: 12px; font-weight: 650; color: var(--text); font-variant-numeric: tabular-nums; }
+.mv-cloud-url { display: block; font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mv-cloud-btns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.mv-cloud-btns .btn { height: 32px; padding: 0 10px; border-radius: 8px; font-size: 12px; justify-content: center; }
 .mv-feedback { margin-top: 14px; }
 .mv-status-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .mv-state-dot { width: 8px; height: 8px; flex: 0 0 auto; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 4px var(--accent-soft); }

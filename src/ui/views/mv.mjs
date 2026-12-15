@@ -39,9 +39,11 @@ export function mount({ root, url, signal, player: music, onLangChange }) {
   };
   let master, selectedVideo, selectedAudio, playback, downloadController, result, resultUrl;
   let statusKey = 'mv.loading', statusVars, title = fallbackSlugTitle(), artist = '', busy = false;
+  let mvExtraMeta = { date: '', genre: '', coverUrl: '' };
+  let cloudCopyTimer = null;
   // 状态点颜色：进行中闪烁，完成为绿色，失败为红色
-  const STATES = { 'mv.loading': 'loading', 'mv.license': 'busy', 'mv.buffering': 'busy', 'mv.downloading': 'busy', 'mv.defrag': 'busy',
-    'mv.ready': 'idle', 'mv.playing': 'ok', 'mv.pressPlay': 'ok', 'mv.complete': 'ok', 'mv.failed': 'error' };
+  const STATES = { 'mv.loading': 'loading', 'mv.license': 'busy', 'mv.buffering': 'busy', 'mv.downloading': 'busy', 'mv.defrag': 'busy', 'mv.cloudWorking': 'busy',
+    'mv.ready': 'idle', 'mv.playing': 'ok', 'mv.pressPlay': 'ok', 'mv.complete': 'ok', 'mv.cloudComplete': 'ok', 'mv.failed': 'error' };
   function status(key, vars) {
     statusKey = key; statusVars = vars; $('status').textContent = t(key, vars);
     $('feedback').dataset.state = STATES[key] || 'idle';
@@ -50,6 +52,7 @@ export function mount({ root, url, signal, player: music, onLangChange }) {
   function controls() {
     $('play').disabled = !master || busy;
     $('download').disabled = !master || busy;
+    if ($('cloud-transfer')) $('cloud-transfer').disabled = !master || busy;
     $('screen-play').disabled = !master || busy; $('screen-play').hidden = !!playback;
     $('video-tracks').disabled = busy; $('audio-tracks').disabled = busy;
     if (busy) setOpen(null, false);
@@ -343,6 +346,11 @@ export function mount({ root, url, signal, player: music, onLangChange }) {
         seconds > 0 ? `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}` : '', `ID ${id}`].filter(Boolean).map(value => badge(value)));
       // artwork.url 是 {w}x{h}{c}.{f} 模板
       const artUrl = size => item.artwork?.url?.replace('{w}', size).replace('{h}', size).replace('{c}', 'bb').replace('{f}', 'jpg') || '';
+      mvExtraMeta = {
+        date: String(post ? (item.uploadDate || '') : (item.releaseDate || '')).slice(0, 10),
+        genre: simp(item.genreNames?.[0]) || '',
+        coverUrl: artUrl(1200)
+      };
       const art = artUrl(600);
       if (art) {
         $('artwork').src = art; $('artwork').hidden = false; $('video').poster = art;
@@ -440,13 +448,101 @@ export function mount({ root, url, signal, player: music, onLangChange }) {
     } catch (e) { if (e.name === 'AbortError') status('mv.cancelled'); else error(e); }
     finally { downloadController = null; busy = false; $('progress').hidden = true; controls(); }
   };
+  if ($('cloud-transfer')) {
+    $('cloud-transfer').onclick = async () => {
+      if (!selectedVideo) return;
+      stopPlayback(); $('error').hidden = true; busy = true; controls();
+      if ($('cloud-result')) $('cloud-result').hidden = true;
+      $('save').hidden = true;
+      $('progress').removeAttribute('value'); $('progress').hidden = false;
+      status('mv.cloudWorking');
+      downloadController = new AbortController();
+      try {
+        await ensureMetaReady(downloadController.signal);
+        downloadController.signal.throwIfAborted();
+        const isEn = AmI18n.lang === 'en';
+        const height = post
+          ? (selectedVideo.height || 0)
+          : (Number(String(selectedVideo.RESOLUTION || '').split('x')[1]) || 0);
+        const payload = post
+          ? {
+              mediaType: 'mv',
+              directUrl: selectedVideo.url,
+              lang: isEn ? 'en' : 'zh',
+              meta: {
+                title,
+                artist,
+                date: mvExtraMeta.date,
+                genre: mvExtraMeta.genre,
+                coverUrl: mvExtraMeta.coverUrl,
+                height,
+                directCodecs: selectedVideo.codec || ''
+              }
+            }
+          : {
+              mediaType: 'mv',
+              adamId: id,
+              videoUrl: selectedVideo.url,
+              audioUrl: selectedAudio?.url || undefined,
+              quality: height ? `${height}p` : '1080p',
+              lang: isEn ? 'en' : 'zh',
+              meta: {
+                title,
+                artist,
+                date: mvExtraMeta.date,
+                genre: mvExtraMeta.genre,
+                coverUrl: mvExtraMeta.coverUrl
+              }
+            };
+        const resp = await fetch('/api/cloud-transfer-mv', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: downloadController.signal
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || data.status !== 'ok' || !data.data?.downloadPage) {
+          throw new Error(data.error || `HTTP ${resp.status}`);
+        }
+        const info = data.data;
+        const sizeMb = info.size ? `${(info.size / 1048576).toFixed(1)} MB` : '';
+        const specLine = [info.spec || (info.height ? `${info.height}p` : ''), sizeMb].filter(Boolean).join(' · ');
+        if ($('cloud-spec')) $('cloud-spec').textContent = specLine || info.fileName || 'MP4';
+        if ($('cloud-url')) {
+          $('cloud-url').textContent = info.downloadPage;
+          $('cloud-url').title = info.downloadPage;
+        }
+        if ($('cloud-open')) $('cloud-open').href = info.downloadPage;
+        if ($('cloud-copy')) {
+          $('cloud-copy').textContent = t('mv.copyLink');
+          $('cloud-copy').onclick = async () => {
+            try {
+              await navigator.clipboard.writeText(info.downloadPage);
+              $('cloud-copy').textContent = t('mv.copiedLink');
+              clearTimeout(cloudCopyTimer);
+              cloudCopyTimer = setTimeout(() => {
+                if ($('cloud-copy')) $('cloud-copy').textContent = t('mv.copyLink');
+              }, 1500);
+            } catch {}
+          };
+        }
+        if ($('cloud-result')) $('cloud-result').hidden = false;
+        status('mv.cloudComplete');
+      } catch (e) {
+        if (e.name === 'AbortError') status('mv.cancelled');
+        else error(e);
+      } finally {
+        downloadController = null; busy = false; $('progress').hidden = true; controls();
+      }
+    };
+  }
   // MV 与常驻播放条上的音乐同时只播放一个
   $('video').addEventListener('play', () => music.pause());
   music.onChange((current, playing) => { if (playing) $('video').pause(); });
   $('screen-play').onclick = () => $('play').click();
   $('cancel').onclick =() => { downloadController?.abort(); stopPlayback(); status('mv.cancelled'); };
   // 离开页面或关闭标签页：停止播放、取消下载并清理临时文件
-  function cleanup() { downloadController?.abort(); stopPlayback(); if (resultUrl) URL.revokeObjectURL(resultUrl); result?.dispose(); result = null; resultUrl = null; }
+  function cleanup() { clearTimeout(cloudCopyTimer); downloadController?.abort(); stopPlayback(); if (resultUrl) URL.revokeObjectURL(resultUrl); result?.dispose(); result = null; resultUrl = null; }
   signal.addEventListener('abort', cleanup, { once: true });
   addEventListener('pagehide', cleanup, { signal });
   // 切换语言：标题等由 amp-api 按语言返回，重新获取
