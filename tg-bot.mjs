@@ -2126,6 +2126,33 @@ function lyricsDisplayStem(remoteName, info = {}) {
   return isBadName(fallback) ? 'Lyrics' : fallback;
 }
 
+/**
+ * Local Bot API 运行在独立容器用户（uid=101 telegram-bot-api）下，通过 /tmp 共享宿主机文件；
+ * mkdtemp 创建的 0700 目录会导致容器内 stat() 报 EACCES（Telegram 返回 can't get stat about the file）。
+ * 发送 file:// 前统一确保文件 0644 可读，并将位于 /tmp 下的各级父目录补齐 +x 穿越位（如 0700 -> 0711）。
+ */
+function ensureLocalApiReadable(targetPath) {
+  if (process.platform === 'win32' || !targetPath) return;
+  try {
+    const abs = path.resolve(String(targetPath).replace(/^file:\/\//i, ''));
+    if (!abs.startsWith('/tmp/')) return;
+    if (fs.existsSync(abs)) {
+      try { fs.chmodSync(abs, 0o644); } catch {}
+    }
+    let dir = path.dirname(abs);
+    for (let depth = 0; depth < 5 && dir && dir !== '/tmp' && dir.startsWith('/tmp/'); depth++) {
+      try {
+        const st = fs.statSync(dir);
+        const mode = st.mode & 0o7777;
+        if ((mode & 0o001) === 0) {
+          fs.chmodSync(dir, mode | 0o111);
+        }
+      } catch {}
+      dir = path.dirname(dir);
+    }
+  } catch {}
+}
+
 async function tgSendFile(method, fieldName, filePath, fileName, fields = {}, maxRetries = 3) {
   const absPath = path.resolve(filePath);
   const isLocalApi = TG_API_BASE.includes('127.0.0.1') || TG_API_BASE.includes('localhost');
@@ -2142,12 +2169,15 @@ async function tgSendFile(method, fieldName, filePath, fileName, fields = {}, ma
 
   // 官方 Local Bot API 专线零拷贝极速直传
   if (isLocalApi && fs.existsSync(absPath)) {
+    ensureLocalApiReadable(absPath);
     const body = {
       ...fields,
       [fieldName]: `file://${absPath}`
     };
     if (fields.thumbnailPath && fs.existsSync(fields.thumbnailPath)) {
-      body.thumbnail = `file://${path.resolve(fields.thumbnailPath)}`;
+      const absThumb = path.resolve(fields.thumbnailPath);
+      ensureLocalApiReadable(absThumb);
+      body.thumbnail = `file://${absThumb}`;
     }
     delete body.thumbnailPath;
     // 私聊无需群组滑动窗口节流，直接交给 tgCall 统一重试；文件上传给予 300 秒窗口
@@ -2268,6 +2298,16 @@ async function tgSendMediaGroup(chatId, mediaArray, filesMap = {}, maxRetries = 
   const sendOnce = async () => {
     // 官方 Local Bot API 零拷贝模式，或远端 API 纯 file_id 秒传模式：直接走 JSON tgCall(..., 1)
     if (!hasFileUploads) {
+      if (isLocalApi && Array.isArray(mediaArray)) {
+        for (const item of mediaArray) {
+          if (typeof item?.media === 'string' && item.media.startsWith('file://')) {
+            ensureLocalApiReadable(item.media);
+          }
+          if (typeof item?.thumbnail === 'string' && item.thumbnail.startsWith('file://')) {
+            ensureLocalApiReadable(item.thumbnail);
+          }
+        }
+      }
       return await tgCall('sendMediaGroup', {
         chat_id: chatId,
         media: mediaArray

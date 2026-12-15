@@ -162,6 +162,21 @@ function resolveSafeTmpPath(targetPath, { isFileName = false } = {}) {
   return resolved;
 }
 
+/**
+ * 供本地零拷贝传输给不同 UID 进程（例如 Docker 内的 telegram-bot-api uid=101）时，
+ * 将 mkdtemp 创建的私有 0700 目录开放穿越位（0711，仍禁止枚举目录内文件）并确保产物文件可读（0644）。
+ */
+async function makeLocalShareReadable(dirPath, filePaths = []) {
+  if (process.platform === 'win32') return;
+  if (dirPath) {
+    try { await fs.promises.chmod(dirPath, 0o711); } catch {}
+  }
+  for (const fp of filePaths) {
+    if (!fp) continue;
+    try { await fs.promises.chmod(fp, 0o644); } catch {}
+  }
+}
+
 /** 校验封面 URL，仅允许 Apple CDN HTTPS 地址以防 SSRF */
 function isAllowedCoverUrl(rawUrl) {
   try {
@@ -2282,6 +2297,7 @@ async function _finalizeBatchSessionCore({
           const partName = groups.length > 1 ? `${baseName} [part ${i + 1}].zip` : finalZipName;
           const partFiles = errorLogName ? [...groups[i], errorLogName] : groups[i];
           await packZipFolder(sessionDir, partPath, partFiles);
+          await makeLocalShareReadable(null, [partPath]);
           const partStat = fs.statSync(partPath);
           const trackFiles = groups[i].filter((name) => /\.(m4a|mp3|flac)$/i.test(name)).length;
           zipParts.push({ filePath: partPath, fileName: partName, fileSize: partStat.size, totalFiles: partFiles.length, trackFiles });
@@ -2371,6 +2387,7 @@ async function _finalizeBatchSessionCore({
     // sessionDir 与半截 .zip 会永久残留（cleanupStaleSessions 只清特定前缀）
     try {
       await packZipFolder(sessionDir, zipFilePath);
+      await makeLocalShareReadable(null, [zipFilePath]);
       const zipStat = await fs.promises.stat(zipFilePath);
       const tEnd = performance.now();
       console.log(`[Cloud-Transfer] 📦 全辑 ZIP 本地就绪: ${finalZipName} (大小: ${(zipStat.size / (1024 * 1024)).toFixed(1)}MB, 耗时: ${((tEnd - t0) / 1000).toFixed(2)}s)`);
@@ -3340,9 +3357,12 @@ async function processTransfer(body, { signal } = {}) {
       lrcFilePath = path.join(targetDir, lyricsFilename);
       await fs.promises.writeFile(lrcFilePath, lyricsContent, 'utf8');
     }
+    const extraLyricsPaths = [];
     for (const extra of extraLyrics) {
       if (extra.filename === lyricsFilename) continue;
-      await fs.promises.writeFile(path.join(targetDir, extra.filename), extra.content, 'utf8');
+      const ep = path.join(targetDir, extra.filename);
+      await fs.promises.writeFile(ep, extra.content, 'utf8');
+      extraLyricsPaths.push(ep);
     }
 
     let thumbFilePath = null;
@@ -3367,6 +3387,8 @@ async function processTransfer(body, { signal } = {}) {
         try { await fs.promises.rm(coverRawPath, { force: true }); } catch {}
       }
     }
+
+    await makeLocalShareReadable(targetDir, [audioFilePath, lrcFilePath, thumbFilePath, ...extraLyricsPaths]);
 
     const tEnd = performance.now();
     console.log(`[Cloud-Transfer] 🎧 本地就绪: ${standardM4aName} (大小: ${(audioOut.size / (1024 * 1024)).toFixed(1)}MB, 缩略图: ${thumbFilePath ? '就绪' : '无'}, 耗时: ${((tEnd - t0) / 1000).toFixed(2)}s)`);
@@ -4071,6 +4093,7 @@ async function processMvTransfer(body, { signal } = {}) {
           await fs.promises.copyFile(mvRes.thumbPath, finalThumbPath).catch(() => { finalThumbPath = null; });
         }
       }
+      await makeLocalShareReadable(persistentDir, [finalMp4Path, finalThumbPath]);
       return {
         filePath: finalMp4Path,
         fileName: mp4FileName,

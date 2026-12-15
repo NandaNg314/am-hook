@@ -232,6 +232,15 @@ async function runTests() {
     assert.equal(jOk.data.width, 640);
     assert.equal(jOk.data.height, 360);
     assert.ok(jOk.data.thumbPath && fs.existsSync(jOk.data.thumbPath));
+    // 回归：POSIX 下 noUpload 本地直出目录必须开放穿越位 (0711) 且产物可读 (0644)，否则 Docker Local Bot API (uid=101) stat 必报 EACCES
+    if (process.platform !== 'win32') {
+      const dirMode = fs.statSync(path.dirname(jOk.data.filePath)).mode & 0o777;
+      const mp4Mode = fs.statSync(jOk.data.filePath).mode & 0o777;
+      const thumbMode = fs.statSync(jOk.data.thumbPath).mode & 0o777;
+      assert.ok((dirMode & 0o001) !== 0, `expected local share dir traversable, got 0o${dirMode.toString(8)}`);
+      assert.ok((mp4Mode & 0o004) !== 0, `expected mp4 world-readable, got 0o${mp4Mode.toString(8)}`);
+      assert.ok((thumbMode & 0o004) !== 0, `expected thumb world-readable, got 0o${thumbMode.toString(8)}`);
+    }
     // 检查临时目录 am_mv_* 零残留
     const leftover = fs.readdirSync(TMP_ROOT).filter((n) => n.startsWith('am_mv_'));
     assert.equal(leftover.length, 0, `unexpected am_mv_ leftover: ${leftover.join(',')}`);
