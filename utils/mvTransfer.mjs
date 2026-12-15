@@ -375,6 +375,46 @@ function describeSelection(video, audio, audioChosen = true) {
   return { spec, qualityTag: tag };
 }
 
+function normalizeTrackUrlParts(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || ''));
+    const pathname = u.pathname;
+    const slash = pathname.lastIndexOf('/');
+    const baseName = slash >= 0 ? pathname.slice(slash + 1) : pathname;
+    return { originPath: `${u.origin}${pathname}`, pathname, baseName };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 将调用方传入的轨道 URL 映射到服务端最新拉取的 master 轨道。
+ * Apple webPlayback 每次签发的子清单都携带动态 ?accessKey=...（且可能轮换边缘域名），
+ * 仅做全字符串相等会导致 Web MV 云转存与 TG Bot 按钮 100% 匹配失败；
+ * 分级匹配后始终返回新 master 中带有效签名的受信轨道，不放宽白名单边界。
+ */
+function matchTrackByUrl(tracks, targetUrl) {
+  if (!targetUrl || !Array.isArray(tracks) || !tracks.length) return null;
+  const exact = tracks.find((t) => t?.url === targetUrl);
+  if (exact) return exact;
+  const target = normalizeTrackUrlParts(targetUrl);
+  if (!target) return null;
+  const parsed = tracks
+    .map((t) => ({ track: t, parts: normalizeTrackUrlParts(t?.url) }))
+    .filter((x) => x.parts);
+  const byOriginPath = parsed.find((x) => x.parts.originPath === target.originPath);
+  if (byOriginPath) return byOriginPath.track;
+  if (target.pathname && target.pathname !== '/') {
+    const byPath = parsed.find((x) => x.parts.pathname === target.pathname);
+    if (byPath) return byPath.track;
+  }
+  if (target.baseName && target.baseName.length > 4) {
+    const byBase = parsed.find((x) => x.parts.baseName === target.baseName);
+    if (byBase) return byBase.track;
+  }
+  return null;
+}
+
 /**
  * Select video + audio tracks from a parsed master playlist.
  * @param {{videos: Array, audios: Array}} master
@@ -388,7 +428,7 @@ export function selectMvTracks(master, opts = {}) {
 
   let video;
   if (videoUrl) {
-    video = videos.find((v) => v.url === videoUrl);
+    video = matchTrackByUrl(videos, videoUrl);
     if (!video) throw new Error('Requested videoUrl not found in MV master playlist');
   } else {
     const maxHeight = qualityHeightFor(quality);
@@ -414,7 +454,7 @@ export function selectMvTracks(master, opts = {}) {
 
   let audio = null;
   if (audioUrl) {
-    audio = audios.find((a) => a.url === audioUrl);
+    audio = matchTrackByUrl(audios, audioUrl);
     if (!audio) throw new Error('Requested audioUrl not found in MV master playlist');
   } else if (audios.length) {
     const inGroup = audios.filter((a) => a.groupId && a.groupId === video.audioGroup);

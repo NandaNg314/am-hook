@@ -82,6 +82,31 @@ async function runTests() {
   assert.equal(selSdr.height, 2160);
   assert.equal(selSdr.video.url, 'https://play.itunes.apple.com/hls/mv/v_2160_sdr.m3u8');
 
+  // 回归：Apple webPlayback 每次签发动态 ?accessKey=...（且可能轮换 CDN 域名）时仍能精准匹配新 master 轨道并拒绝非法 URL
+  const signedMaster = parseMvMaster(
+    masterBody
+      .replace('v_1080.m3u8', 'v_1080.m3u8?accessKey=FRESH_SIG_VIDEO')
+      .replace('audio_aac.m3u8', 'audio_aac.m3u8?accessKey=FRESH_SIG_AUDIO'),
+    'https://mvod.itunes.apple.com/hls/mv/master.m3u8'
+  );
+  const selRotated = selectMvTracks(signedMaster, {
+    videoUrl: 'https://edge-alt.itunes.apple.com/hls/mv/v_1080.m3u8?accessKey=STALE_CLIENT_SIG',
+    audioUrl: 'https://mvod.itunes.apple.com/hls/mv/audio_aac.m3u8?accessKey=STALE_AUDIO_SIG'
+  });
+  assert.equal(selRotated.video.url, 'https://mvod.itunes.apple.com/hls/mv/v_1080.m3u8?accessKey=FRESH_SIG_VIDEO');
+  assert.equal(selRotated.audio.url, 'https://mvod.itunes.apple.com/hls/mv/audio_aac.m3u8?accessKey=FRESH_SIG_AUDIO');
+  assert.throws(
+    () => selectMvTracks(signedMaster, { videoUrl: 'https://mvod.itunes.apple.com/hls/mv/not_in_master.m3u8?accessKey=X' }),
+    /Requested videoUrl not found/
+  );
+  assert.throws(
+    () => selectMvTracks(signedMaster, {
+      videoUrl: 'https://mvod.itunes.apple.com/hls/mv/v_1080.m3u8?accessKey=OK',
+      audioUrl: 'https://mvod.itunes.apple.com/hls/mv/not_in_master_audio.m3u8'
+    }),
+    /Requested audioUrl not found/
+  );
+
   const presets = buildMvPresets(master);
   assert.ok(presets.length >= 3, `expected >=3 presets, got ${presets.length}`);
   assert.equal(presets[0].height, 2160);
