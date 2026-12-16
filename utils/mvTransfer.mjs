@@ -717,6 +717,8 @@ class MediaWasmSessionImpl {
   /** Drop the instance reference (the instance becomes unusable afterwards). */
   dispose() {
     this._released = true;
+    this.wasm = null;
+    this._files = null;
   }
 }
 
@@ -1475,7 +1477,7 @@ export async function processMvDownload(opts = {}) {
   });
 
   // 3. download + decrypt track(s) with one isolated WASM session
-  const wasm = await createMediaWasmSession({ wasmPath });
+  let wasm = null;
   const videoPath = path.join(workDir, 'video.fmp4');
   const hasSeparateAudio = Boolean(selected.audio && selected.audio.url);
   const audioPath = hasSeparateAudio ? path.join(workDir, 'audio.fmp4') : null;
@@ -1483,6 +1485,7 @@ export async function processMvDownload(opts = {}) {
   if (audioPath) intermediateFiles.push(audioPath);
   const sharedKeys = keyCache || new Map();
   try {
+    wasm = await createMediaWasmSession({ wasmPath });
     const videoInfo = await downloadAndDecryptMvTrack({
       trackUrl: selected.video.url,
       trackName: 'video',
@@ -1557,7 +1560,8 @@ export async function processMvDownload(opts = {}) {
     await cleanupIntermediates();
     throw err;
   } finally {
-    try { wasm.dispose(); } catch {}
+    try { wasm?.dispose(); } catch {}
+    wasm = null;
   }
 }
 

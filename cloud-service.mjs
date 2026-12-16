@@ -1152,33 +1152,15 @@ function buildBilingualLrc(ttmlContent, targetLang = 'zh-Hans-CN') {
 
 /* ==================== 原生 MP4 标签注入 ==================== */
 
-function createDataAtom(type, flags, payload) {
-  // MP4 fourcc 必须精确 4 字节，非 ASCII (如 \xa9) 必须用 charCodeAt 保证单字节
-  const typeBytes = Uint8Array.from(type, c => c.charCodeAt(0));
-  // `data` box：8B header + 4B type_indicator + 4B locale = 16B，payload 紧随其后
-  const dataSize = 16 + payload.length;
-  const dataHeader = new Uint8Array(dataSize);
-  const dataView = new DataView(dataHeader.buffer);
-  dataView.setUint32(0, dataSize, false);
-  dataHeader.set(new TextEncoder().encode('data'), 4);
-  dataView.setUint32(8, flags, false);
-  dataView.setUint32(12, 0, false);
-  dataHeader.set(payload, 16);
+const DATA_ATOM_OVERHEAD = 24; // 8-byte atom header + 16-byte data box header
 
-  const atomSize = 8 + dataSize;
-  const atomHeader = new Uint8Array(8);
-  new DataView(atomHeader.buffer).setUint32(0, atomSize, false);
-  atomHeader.set(typeBytes, 4);
-
-  const res = new Uint8Array(atomSize);
-  res.set(atomHeader, 0);
-  res.set(dataHeader, 8);
-  return res;
+function dataAtomSpec(type, flags, payload) {
+  return { type, flags, payload };
 }
 
 function createTextAtom(name, text) {
-  if (!text) return new Uint8Array(0);
-  return createDataAtom(name, 1, new TextEncoder().encode(text));
+  if (!text) return null;
+  return dataAtomSpec(name, 1, new TextEncoder().encode(text));
 }
 
 function createTrackAtom(trackNum, totalTracks = 0) {
@@ -1186,7 +1168,7 @@ function createTrackAtom(trackNum, totalTracks = 0) {
   const v = new DataView(buf.buffer);
   v.setUint16(2, Number(trackNum) || 0, false);
   v.setUint16(4, Number(totalTracks) || 0, false);
-  return createDataAtom('trkn', 0, buf);
+  return dataAtomSpec('trkn', 0, buf);
 }
 
 function createDiscAtom(discNum, totalDiscs = 0) {
@@ -1194,16 +1176,20 @@ function createDiscAtom(discNum, totalDiscs = 0) {
   const v = new DataView(buf.buffer);
   v.setUint16(2, Number(discNum) || 0, false);
   v.setUint16(4, Number(totalDiscs) || 0, false);
-  return createDataAtom('disk', 0, buf);
+  return dataAtomSpec('disk', 0, buf);
 }
 
 function createCoverAtom(imageBuf) {
-  if (!imageBuf || imageBuf.length < 4) return new Uint8Array(0);
+  if (!imageBuf || imageBuf.length < 4) return null;
   const isPng = imageBuf[0] === 0x89 && imageBuf[1] === 0x50 && imageBuf[2] === 0x4e && imageBuf[3] === 0x47;
   const isJpg = imageBuf[0] === 0xff && imageBuf[1] === 0xd8 && imageBuf[2] === 0xff;
-  if (!isPng && !isJpg) return new Uint8Array(0);
+  if (!isPng && !isJpg) return null;
   const flag = isPng ? 14 : 13;
-  return createDataAtom('covr', flag, imageBuf);
+  return dataAtomSpec('covr', flag, imageBuf);
+}
+
+function writeFourcc(dest, offset, type) {
+  for (let i = 0; i < 4; i++) dest[offset + i] = type.charCodeAt(i);
 }
 
 function readBoxInfo(bytes, dv, offset, end) {
@@ -1223,33 +1209,26 @@ function readBoxInfo(bytes, dv, offset, end) {
 }
 
 function tagMp4(mp4Bytes, tags) {
-  const atoms = [];
   const rawDate = tags.date || tags.releaseDate || tags.year;
-  if (tags.title) atoms.push(createTextAtom('\xa9nam', tags.title));
-  if (tags.artist) atoms.push(createTextAtom('\xa9ART', tags.artist));
-  if (tags.album) atoms.push(createTextAtom('\xa9alb', tags.album));
-  if (tags.albumArtist) atoms.push(createTextAtom('aART', tags.albumArtist));
-  if (rawDate) atoms.push(createTextAtom('\xa9day', String(rawDate)));
-  if (tags.genre) atoms.push(createTextAtom('\xa9gen', tags.genre));
-  if (tags.composer) atoms.push(createTextAtom('\xa9wrt', tags.composer));
-  if (tags.copyright) atoms.push(createTextAtom('cprt', tags.copyright));
-  if (tags.lyrics) atoms.push(createTextAtom('\xa9lyr', tags.lyrics));
-  if (tags.trackNumber) atoms.push(createTrackAtom(tags.trackNumber, tags.totalTracks || 0));
-  if (tags.discNumber) atoms.push(createDiscAtom(tags.discNumber, tags.totalDiscs || 0));
-  if (tags.cover) atoms.push(createCoverAtom(tags.cover));
+  const atoms = [
+    tags.title && createTextAtom('\xa9nam', tags.title),
+    tags.artist && createTextAtom('\xa9ART', tags.artist),
+    tags.album && createTextAtom('\xa9alb', tags.album),
+    tags.albumArtist && createTextAtom('aART', tags.albumArtist),
+    rawDate && createTextAtom('\xa9day', String(rawDate)),
+    tags.genre && createTextAtom('\xa9gen', tags.genre),
+    tags.composer && createTextAtom('\xa9wrt', tags.composer),
+    tags.copyright && createTextAtom('cprt', tags.copyright),
+    tags.lyrics && createTextAtom('\xa9lyr', tags.lyrics),
+    tags.trackNumber ? createTrackAtom(tags.trackNumber, tags.totalTracks || 0) : null,
+    tags.discNumber ? createDiscAtom(tags.discNumber, tags.totalDiscs || 0) : null,
+    tags.cover ? createCoverAtom(tags.cover) : null
+  ].filter(Boolean);
 
-  const totalPayloadLen = atoms.reduce((sum, a) => sum + a.length, 0);
-  if (totalPayloadLen === 0) return mp4Bytes;
+  if (atoms.length === 0) return mp4Bytes;
 
-  const ilstSize = 8 + totalPayloadLen;
-  const fullNewIlst = new Uint8Array(ilstSize);
-  new DataView(fullNewIlst.buffer).setUint32(0, ilstSize, false);
-  fullNewIlst.set(new TextEncoder().encode('ilst'), 4);
-  let pos = 8;
-  for (const a of atoms) {
-    fullNewIlst.set(a, pos);
-    pos += a.length;
-  }
+  const ilstPayloadLen = atoms.reduce((sum, a) => sum + DATA_ATOM_OVERHEAD + a.payload.length, 0);
+  const ilstSize = 8 + ilstPayloadLen;
 
   const dv = new DataView(mp4Bytes.buffer, mp4Bytes.byteOffset, mp4Bytes.byteLength);
   let moovOffset = -1;
@@ -1302,32 +1281,46 @@ function tagMp4(mp4Bytes, tags) {
     0x00                     // name
   ]);
 
-  const metaSize = 12 + hdlrBox.length + fullNewIlst.length;
-  const metaBox = new Uint8Array(metaSize);
-  new DataView(metaBox.buffer).setUint32(0, metaSize, false);
-  metaBox.set(new TextEncoder().encode('meta'), 4);
-  metaBox.set(hdlrBox, 12);
-  metaBox.set(fullNewIlst, 12 + hdlrBox.length);
-
-  const udtaTotal = 8 + metaBox.length;
-  const finalUdta = new Uint8Array(udtaTotal);
-  new DataView(finalUdta.buffer).setUint32(0, udtaTotal, false);
-  finalUdta.set(new TextEncoder().encode('udta'), 4);
-  finalUdta.set(metaBox, 8);
-
-  const newMoovSize = (udtaOffset === -1 ? moovSize : moovSize - udtaSize) + finalUdta.length;
-  const newMoov = new Uint8Array(newMoovSize);
-  const moovBeforeUdta = udtaOffset === -1 ? moovBytes : moovBytes.subarray(0, udtaOffset);
-  const moovAfterUdta = udtaOffset === -1 ? new Uint8Array(0) : moovBytes.subarray(udtaOffset + udtaSize);
-
-  newMoov.set(moovBeforeUdta, 0);
-  newMoov.set(finalUdta, moovBeforeUdta.length);
-  newMoov.set(moovAfterUdta, moovBeforeUdta.length + finalUdta.length);
-  new DataView(newMoov.buffer).setUint32(0, newMoovSize, false);
-
+  const metaSize = 12 + hdlrBox.length + ilstSize;
+  const udtaTotal = 8 + metaSize;
+  const newMoovSize = (udtaOffset === -1 ? moovSize : moovSize - udtaSize) + udtaTotal;
   const finalMp4 = new Uint8Array(mp4Bytes.length - moovSize + newMoovSize);
+
   finalMp4.set(mp4Bytes.subarray(0, moovOffset), 0);
-  finalMp4.set(newMoov, moovOffset);
+  const moovBeforeLen = udtaOffset === -1 ? moovSize : udtaOffset;
+  finalMp4.set(mp4Bytes.subarray(moovOffset, moovOffset + moovBeforeLen), moovOffset);
+
+  // 直接写入最终缓冲区，仅保留封面/字段的一份载荷，避免多层 Uint8Array 复制造成峰值内存膨胀
+  const fdvOut = new DataView(finalMp4.buffer, finalMp4.byteOffset, finalMp4.byteLength);
+  fdvOut.setUint32(moovOffset, newMoovSize, false);
+  const udtaAt = moovOffset + moovBeforeLen;
+  fdvOut.setUint32(udtaAt, udtaTotal, false);
+  writeFourcc(finalMp4, udtaAt + 4, 'udta');
+
+  const metaAt = udtaAt + 8;
+  fdvOut.setUint32(metaAt, metaSize, false);
+  writeFourcc(finalMp4, metaAt + 4, 'meta');
+  finalMp4.set(hdlrBox, metaAt + 12);
+
+  const ilstAt = metaAt + 12 + hdlrBox.length;
+  fdvOut.setUint32(ilstAt, ilstSize, false);
+  writeFourcc(finalMp4, ilstAt + 4, 'ilst');
+  let p = ilstAt + 8;
+  for (const a of atoms) {
+    const atomSize = DATA_ATOM_OVERHEAD + a.payload.length;
+    fdvOut.setUint32(p, atomSize, false);
+    writeFourcc(finalMp4, p + 4, a.type);
+    fdvOut.setUint32(p + 8, 16 + a.payload.length, false);
+    writeFourcc(finalMp4, p + 12, 'data');
+    fdvOut.setUint32(p + 16, a.flags, false);
+    fdvOut.setUint32(p + 20, 0, false);
+    finalMp4.set(a.payload, p + 24);
+    p += atomSize;
+  }
+
+  if (udtaOffset !== -1 && udtaOffset + udtaSize < moovSize) {
+    finalMp4.set(mp4Bytes.subarray(moovOffset + udtaOffset + udtaSize, moovOffset + moovSize), p);
+  }
   finalMp4.set(mp4Bytes.subarray(moovOffset + moovSize), moovOffset + newMoovSize);
 
   // ⚠️ moov 增大（注入 udta/meta/ilst）后，若 mdat 位于 moov 之后，整个 mdat 的
@@ -3573,9 +3566,25 @@ class GlobalTransferQueue {
       item.reject(err);
     } finally {
       this.activeCount--;
+      if (this.activeCount === 0) collectGarbageAfterBurst();
       setImmediate(() => this._processNext());
     }
   }
+}
+
+/// 任务波峰结束后提示 V8 尽快回收 Buffer/WASM 等外部内存（需 `--expose-gc`）
+function collectGarbageAfterBurst() {
+  if (typeof global.gc !== 'function') return;
+  const rss = process.memoryUsage().rss;
+  if (rss < 512 * 1024 * 1024) return;
+  setImmediate(() => {
+    const before = process.memoryUsage().rss;
+    try { global.gc(); } catch { return; }
+    const after = process.memoryUsage().rss;
+    if (before - after > 32 * 1024 * 1024) {
+      console.log(`[GC] 队列空闲回收内存: ${(before / 1048576).toFixed(0)}MB -> ${(after / 1048576).toFixed(0)}MB`);
+    }
+  });
 }
 
 // 全局排队调度器，并发默认为 2（支持环境变量 CLOUD_CONCURRENCY 配置），兼顾极速下载与服务器负载
@@ -4952,6 +4961,19 @@ if (process.env.AM_CLOUD_NO_LISTEN !== '1') {
     cleanupStaleSessions();
     // 收紧到 10 分钟：Hi-Res 大专辑连续转存时临时文件堆积很快，30 分钟一次容易堆满磁盘
     setInterval(cleanupStaleSessions, 10 * 60 * 1000).unref();
+    // 高水位时主动触发 V8 回收，避免重任务波峰把 RSS 推过 cgroup 上限
+    const gcRssLimit = Math.max(256, parseInt(process.env.CLOUD_GC_RSS_MB || '900', 10)) * 1024 * 1024;
+    setInterval(() => {
+      if (typeof global.gc !== 'function') return;
+      const rss = process.memoryUsage().rss;
+      if (rss <= gcRssLimit) return;
+      const before = rss;
+      try { global.gc(); } catch { return; }
+      const after = process.memoryUsage().rss;
+      if (before - after > 32 * 1024 * 1024) {
+        console.log(`[GC] 高水位回收内存: ${(before / 1048576).toFixed(0)}MB -> ${(after / 1048576).toFixed(0)}MB`);
+      }
+    }, 15 * 1000).unref();
   });
 
   // 全局异常与未处理 Promise 拒绝守护，确保服务 7x24 小时稳定在线，永不崩溃闪退
