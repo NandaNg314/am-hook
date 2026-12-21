@@ -17,7 +17,11 @@ import {
   selectMvTracks,
   buildMvPresets,
   createMediaWasmSession,
-  muxMvToMp4
+  downloadAndDecryptMvTrack,
+  probeMvMp4,
+  makeMvThumbnail,
+  muxMvToMp4,
+  processMvDownload
 } from '../utils/mvTransfer.mjs';
 
 const TMP_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'am_mv_unit_'));
@@ -170,11 +174,237 @@ async function runTests() {
   execFileSync('ffmpeg', ['-v', 'error', '-i', outMp4, '-f', 'null', '-']);
   console.log(`✔ ffmpeg 混流与校验通过 (${muxRes.width}x${muxRes.height}, ${muxRes.duration.toFixed(1)}s, ${(muxRes.size / 1024).toFixed(1)}KiB)`);
 
+  // 4b. 回归：muxMvToMp4 / probeMvMp4 / makeMvThumbnail 遵循 signal 中止，绝不触发无封面重试
+  console.log('4b. 验证 muxMvToMp4 / probeMvMp4 / makeMvThumbnail 外部 signal 中止（不走无封面重试）...');
+  const preAborted = new AbortController();
+  preAborted.abort(new Error('client cancelled mux'));
+  const abortedOutMp4 = path.join(TMP_ROOT, 'aborted_mux.mp4');
+  let warnCount = 0;
+  const origWarn = console.warn;
+  console.warn = (...args) => {
+    if (String(args[0] || '').includes('retrying without cover')) warnCount++;
+    origWarn(...args);
+  };
+  try {
+    await assert.rejects(
+      () => muxMvToMp4({
+        videoPath: vIn,
+        audioPath: aIn,
+        coverPath: coverIn,
+        outputPath: abortedOutMp4,
+        signal: preAborted.signal
+      }),
+      (err) => err && (err.name === 'AbortError' || err.code === 'ABORT_ERR')
+    );
+    assert.equal(warnCount, 0, 'signal 中止时不得触发无封面重试');
+    assert.equal(fs.existsSync(abortedOutMp4), false, '中止的 mux 不应留下输出文件');
+
+    await assert.rejects(
+      () => probeMvMp4(outMp4, { signal: preAborted.signal }),
+      (err) => err && (err.name === 'AbortError' || err.code === 'ABORT_ERR')
+    );
+    await assert.rejects(
+      () => makeMvThumbnail({
+        outputPath: outMp4,
+        coverPath: coverIn,
+        thumbPath: path.join(TMP_ROOT, 'aborted_thumb.jpg'),
+        signal: preAborted.signal
+      }),
+      (err) => err && (err.name === 'AbortError' || err.code === 'ABORT_ERR')
+    );
+  } finally {
+    console.warn = origWarn;
+  }
+  console.log('✔ muxMvToMp4 / probeMvMp4 / makeMvThumbnail signal 中止且零无封面误重试');
+
+  // 4c. 回归：并发音视频轨拉流解密 + 混流通过 + 分片彻底失败立即掐断在途窗口 + directUrl 异常清理
+  console.log('4c. 验证音视频双轨并发拉流 + WASM initTrack + 混流 + 分片失败快速掐断 + directUrl 异常清理...');
+  // 构造真实的 fragmented MP4 视频轨与音频轨，拆分 init (ftyp+moov) 和媒体分片 (moof+mdat...)
+  const vFmp4Path = path.join(TMP_ROOT, 'v_frag.mp4');
+  const aFmp4Path = path.join(TMP_ROOT, 'a_frag.mp4');
+  execFileSync('ffmpeg', [
+    '-y', '-v', 'error',
+    '-f', 'lavfi', '-i', 'color=c=green:s=640x360:d=2',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+    '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+    '-f', 'mp4', vFmp4Path
+  ]);
+  execFileSync('ffmpeg', [
+    '-y', '-v', 'error',
+    '-f', 'lavfi', '-i', 'sine=frequency=523:sample_rate=48000:duration=2',
+    '-c:a', 'aac',
+    '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+    '-f', 'mp4', aFmp4Path
+  ]);
+
+  function splitFmp4InitAndMedia(buf) {
+    let pos = 0;
+    let initEnd = 0;
+    while (pos + 8 <= buf.length) {
+      let size = buf.readUInt32BE(pos);
+      const kind = buf.toString('latin1', pos + 4, pos + 8);
+      if (size === 1 && pos + 16 <= buf.length) size = Number(buf.readBigUInt64BE(pos + 8));
+      else if (size === 0) size = buf.length - pos;
+      if (size < 8 || pos + size > buf.length) break;
+      if (kind === 'moof') break;
+      pos += size;
+      initEnd = pos;
+    }
+    assert.ok(initEnd > 0 && initEnd < buf.length, 'fMP4 应能准确拆分 init 与 moof');
+    return { initEnd, mediaLen: buf.length - initEnd };
+  }
+
+  const vBuf = fs.readFileSync(vFmp4Path);
+  const aBuf = fs.readFileSync(aFmp4Path);
+  const vSplit = splitFmp4InitAndMedia(vBuf);
+  const aSplit = splitFmp4InitAndMedia(aBuf);
+
+  let inFlightTrackFetches = 0;
+  let maxConcurrentTrackFetches = 0;
+  let hungSegClosedCount = 0;
+
   // 5. 端到端 HTTP 路由测试：POST /api/cloud-transfer-mv & /api/cloud-transfer (mediaType: 'mv')
-  console.log('5. 验证 cloud-service.mjs /api/cloud-transfer-mv 路由、SSRF 拦截与直链封装...');
-  // 启动 mock Apple CDN 服务器（绑定与 HOOK_BASE 同源的临时端口）
+  console.log('5. 验证 cloud-service.mjs /api/cloud-transfer-mv 路由、错误码透传、并发混流与直链封装...');
+  // 启动 mock Apple CDN / hook 服务器（绑定与 HOOK_BASE 同源的临时端口）
   const mockCdn = http.createServer((req, res) => {
-    if (req.url === '/direct/test.mp4') {
+    const reqUrl = new URL(req.url, 'http://127.0.0.1');
+    const p = reqUrl.pathname;
+
+    // 5.1 /parse/mv/<id> 错误码透传用例
+    if (p === '/parse/mv/451001') {
+      res.writeHead(451, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 1, errorCode: 'REGION_UNAVAILABLE', msg: 'region unavailable' }));
+      return;
+    }
+    if (p === '/parse/mv/429001') {
+      res.writeHead(429, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 1, errorCode: 'UPSTREAM_RATE_LIMITED', msg: 'rate limited' }));
+      return;
+    }
+    if (p === '/parse/mv/503001') {
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 1, errorCode: 'SESSION_EXPIRED', msg: 'session expired' }));
+      return;
+    }
+    if (p === '/parse/mv/504001') {
+      res.writeHead(504, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 1, errorCode: 'UPSTREAM_TIMEOUT', msg: 'timeout' }));
+      return;
+    }
+    if (p === '/parse/mv/502001') {
+      res.writeHead(502, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 1, errorCode: 'UPSTREAM_ERROR', msg: 'apple mvod gateway 502' }));
+      return;
+    }
+
+    // 5.2 并发音视频双轨 HLS mock
+    if (p === '/parse/mv/900001') {
+      const base = `http://127.0.0.1:${mockCdn.address().port}/hls/`;
+      const mBody = [
+        '#EXTM3U',
+        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Stereo",DEFAULT=YES,CHANNELS="2",URI="audio.m3u8"',
+        '#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=640x360,CODECS="avc1.64001e,mp4a.40.2",AUDIO="aud"',
+        'video.m3u8'
+      ].join('\n');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 0, data: { masterUrl: `${base}master.m3u8`, masterBody: mBody } }));
+      return;
+    }
+    if (p === '/hls/video.m3u8') {
+      res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
+      res.end([
+        '#EXTM3U',
+        `#EXT-X-MAP:URI="video.mp4",BYTERANGE="${vSplit.initEnd}@0"`,
+        '#EXTINF:2.000,',
+        `#EXT-X-BYTERANGE:${vSplit.mediaLen}@${vSplit.initEnd}`,
+        'video.mp4',
+        '#EXT-X-ENDLIST'
+      ].join('\n'));
+      return;
+    }
+    if (p === '/hls/audio.m3u8') {
+      res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
+      res.end([
+        '#EXTM3U',
+        `#EXT-X-MAP:URI="audio.mp4",BYTERANGE="${aSplit.initEnd}@0"`,
+        '#EXTINF:2.000,',
+        `#EXT-X-BYTERANGE:${aSplit.mediaLen}@${aSplit.initEnd}`,
+        'audio.mp4',
+        '#EXT-X-ENDLIST'
+      ].join('\n'));
+      return;
+    }
+    if (p === '/hls/video.mp4' || p === '/hls/audio.mp4') {
+      const srcBuf = p === '/hls/video.mp4' ? vBuf : aBuf;
+      inFlightTrackFetches++;
+      maxConcurrentTrackFetches = Math.max(maxConcurrentTrackFetches, inFlightTrackFetches);
+      const serve = () => {
+        inFlightTrackFetches--;
+        const rng = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range || '');
+        if (rng) {
+          const start = Number(rng[1]);
+          const end = Number(rng[2]);
+          const slice = srcBuf.subarray(start, end + 1);
+          res.writeHead(206, {
+            'Content-Type': 'video/mp4',
+            'Content-Length': String(slice.length),
+            'Content-Range': `bytes ${start}-${end}/${srcBuf.length}`
+          });
+          res.end(slice);
+        } else {
+          res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': String(srcBuf.length) });
+          res.end(srcBuf);
+        }
+      };
+      // 轻微延迟使视频与音频分段在网络 I/O 层稳定产生重叠，验证双轨真并发
+      setTimeout(serve, 120).unref?.();
+      return;
+    }
+
+    // 5.3 分片失败快速掐断窗口内其余在途请求
+    if (p === '/failfast/media.m3u8') {
+      res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
+      res.end([
+        '#EXTM3U',
+        `#EXT-X-MAP:URI="init.mp4",BYTERANGE="${vSplit.initEnd}@0"`,
+        '#EXTINF:2.000,',
+        'seg0.mp4',
+        '#EXTINF:2.000,',
+        'seg1.mp4',
+        '#EXTINF:2.000,',
+        'seg2.mp4',
+        '#EXT-X-ENDLIST'
+      ].join('\n'));
+      return;
+    }
+    if (p === '/failfast/init.mp4') {
+      const slice = vBuf.subarray(0, vSplit.initEnd);
+      res.writeHead(206, { 'Content-Type': 'video/mp4', 'Content-Length': String(slice.length) });
+      res.end(slice);
+      return;
+    }
+    if (p === '/failfast/seg0.mp4') {
+      res.writeHead(500, { 'Content-Type': 'text/plain' });
+      res.end('boom');
+      return;
+    }
+    if (p === '/failfast/seg1.mp4' || p === '/failfast/seg2.mp4') {
+      // 故意挂起：seg0 重试耗尽失败后，客户端必须立刻 abort 掐断连接，而不是等 60s 超时
+      req.on('close', () => { hungSegClosedCount++; });
+      res.writeHead(200, { 'Content-Type': 'video/mp4' });
+      res.flushHeaders?.();
+      return;
+    }
+
+    // 5.4 directUrl 中途失败，验证 direct.mp4 必定被清理
+    if (p === '/direct/broken.mp4') {
+      res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': '1048576' });
+      res.write(Buffer.alloc(1024, 0x00));
+      setTimeout(() => req.socket?.destroy(), 30).unref?.();
+      return;
+    }
+
+    if (p === '/direct/test.mp4') {
       const buf = fs.readFileSync(outMp4);
       res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': String(buf.length) });
       res.end(buf);
@@ -188,6 +418,63 @@ async function runTests() {
   process.env.AM_CLOUD_NO_LISTEN = '1';
   process.env.HOOK_BASE = `http://127.0.0.1:${mockPort}`;
   process.env.AM_CLOUD_TMPDIR = TMP_ROOT;
+
+  // 先在 mockCdn 启动后执行并发音视频双轨混流、fail-fast 与 directUrl 清理验证
+  {
+    const dualWorkDir = path.join(TMP_ROOT, 'dual_work');
+    const dualOut = path.join(TMP_ROOT, 'dual_out.mp4');
+    const dualRes = await processMvDownload({
+      adamId: '900001',
+      quality: '1080p',
+      hookBase: `http://127.0.0.1:${mockPort}`,
+      workDir: dualWorkDir,
+      outputPath: dualOut,
+      meta: { title: '并发双轨MV', artist: '测试' }
+    });
+    assert.equal(dualRes.width, 640);
+    assert.equal(dualRes.height, 360);
+    assert.ok(dualRes.videoCodec && dualRes.audioCodec, '并发音视频轨混流后必须同时保留视频与音频编码');
+    assert.ok(maxConcurrentTrackFetches >= 2, `视频与音频轨应并发拉流，实际最大并发=${maxConcurrentTrackFetches}`);
+    assert.equal(fs.readdirSync(dualWorkDir).filter((f) => f.endsWith('.fmp4')).length, 0, '混流完成后不应残留 .fmp4 中间文件');
+
+    // fail-fast：seg0 彻底失败立刻掐断 seg1/seg2
+    const ffWasm = await createMediaWasmSession();
+    const ffStarted = Date.now();
+    try {
+      await assert.rejects(
+        () => downloadAndDecryptMvTrack({
+          trackUrl: `http://127.0.0.1:${mockPort}/failfast/media.m3u8`,
+          trackName: 'video',
+          outPath: path.join(TMP_ROOT, 'ff_out.mp4'),
+          hookBase: `http://127.0.0.1:${mockPort}`,
+          adamId: '900002',
+          wasm: ffWasm,
+          concurrency: 3
+        }),
+        /Media HTTP 500/
+      );
+    } finally {
+      ffWasm.dispose();
+    }
+    const ffElapsed = Date.now() - ffStarted;
+    assert.ok(ffElapsed < 5000, `分片失败应立即掐断在途分片而非等超时 (${ffElapsed}ms)`);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.ok(hungSegClosedCount >= 1, '窗口内其余挂起分片请求必须被 abort 断开');
+
+    // directUrl 失败后必清 direct.mp4
+    const brokenWorkDir = path.join(TMP_ROOT, 'broken_direct_work');
+    await assert.rejects(
+      () => processMvDownload({
+        directUrl: `http://127.0.0.1:${mockPort}/direct/broken.mp4`,
+        hookBase: `http://127.0.0.1:${mockPort}`,
+        workDir: brokenWorkDir,
+        outputPath: path.join(TMP_ROOT, 'broken_direct_out.mp4'),
+        meta: { title: '损坏直链', artist: '测试' }
+      })
+    );
+    assert.equal(fs.existsSync(path.join(brokenWorkDir, 'direct.mp4')), false, 'directUrl 失败后必须清理 direct.mp4');
+    console.log(`✔ 并发音视频轨混流通过 (峰值并发=${maxConcurrentTrackFetches}) + fail-fast (${ffElapsed}ms) + direct.mp4 异常清理通过`);
+  }
 
   const { server, isCleanableTmpEntry } = await import('../cloud-service.mjs');
   assert.equal(isCleanableTmpEntry('am_mv_abc123'), true);
@@ -211,6 +498,45 @@ async function runTests() {
       body: JSON.stringify({ directUrl: 'http://169.254.169.254/latest/meta-data/' })
     });
     assert.equal(rSsrf.status, 400);
+
+    // 5b2. /parse/mv/<id> 上游状态码与 errorCode 原样透传（451 / 429 / 503 / 504 / 502）
+    const r451Zh = await fetch(`http://127.0.0.1:${cloudPort}/api/cloud-transfer-mv`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ adamId: '451001', noUpload: true, lang: 'zh' })
+    });
+    const j451Zh = await r451Zh.json();
+    assert.equal(r451Zh.status, 451);
+    assert.equal(j451Zh.errorCode, 'REGION_UNAVAILABLE');
+    assert.equal(j451Zh.error, '我们当前土耳其区账号没有这个资源（仅在部分其他地区上架）');
+
+    const r451En = await fetch(`http://127.0.0.1:${cloudPort}/api/cloud-transfer-mv`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ adamId: '451001', noUpload: true, lang: 'en' })
+    });
+    const j451En = await r451En.json();
+    assert.equal(r451En.status, 451);
+    assert.equal(j451En.errorCode, 'REGION_UNAVAILABLE');
+    assert.equal(j451En.error, 'This item is not available in our Turkey storefront account.');
+
+    for (const [id, expectStatus, expectCode] of [
+      ['429001', 429, 'UPSTREAM_RATE_LIMITED'],
+      ['503001', 503, 'SESSION_EXPIRED'],
+      ['504001', 504, 'UPSTREAM_TIMEOUT'],
+      ['502001', 502, 'UPSTREAM_ERROR']
+    ]) {
+      const rr = await fetch(`http://127.0.0.1:${cloudPort}/api/cloud-transfer-mv`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ adamId: id, noUpload: true, lang: 'zh' })
+      });
+      const jj = await rr.json();
+      assert.equal(rr.status, expectStatus, `adamId=${id} expected HTTP ${expectStatus}, got ${rr.status}: ${JSON.stringify(jj)}`);
+      assert.equal(jj.errorCode, expectCode, `adamId=${id} expected ${expectCode}, got ${jj.errorCode}`);
+      assert.equal(jj.status, 'error');
+    }
+    console.log('✔ /parse/mv/<id> 451/429/503/504/502 状态码与 errorCode 原样透传通过');
 
     // 5c. 正常直链 + noUpload: true 通过 /api/cloud-transfer (mediaType: 'mv') 分发
     const rOk = await fetch(`http://127.0.0.1:${cloudPort}/api/cloud-transfer`, {

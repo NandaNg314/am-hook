@@ -7,6 +7,7 @@ import {
   downloadDecryptedTrack,
   saveBlob,
   saveTextFile,
+  formatParseError,
 } from './local-download.mjs';
 
 const { detectMode, artistNodes, qualityBadge, qualityIcon, formatTime } = window.AmHook;
@@ -523,6 +524,11 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
     const gofileChecked = document.querySelector('#gofile-toggle')?.checked ?? false;
     const isGofile = mode === 'gofile' || (mode !== 'local' && gofileChecked);
 
+    // 立即加锁，防止用户在等待元数据或配额预扣期间连点导致重复下载与双扣配额
+    const job = { ctl: new AbortController(), done: 0, total: 0, statusText: '' };
+    downloads.set(id, job);
+    showDownload(id);
+
     // ⚠️ 元数据就绪保障：本机下载的标签注入完全依赖 meta，而 meta 由 loadMeta() 异步获取，
     // 与 loadVariants() 并行发起（后者先返回并渲染出下载按钮）。若用户在元数据落定前点击下载，
     // tagMp4 收到的字段全为 undefined → atoms 为空 → 静默返回原文件，产物零标签。
@@ -530,6 +536,12 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
     const isEn = AmI18n.lang === 'en';
     if (!isGofile) {
       const ready = await ensureMetaReady();
+      if (job.ctl.signal.aborted) {
+        downloads.delete(id);
+        showDownload(id);
+        toast(t('dl.cancelled'));
+        return;
+      }
       if (!ready) {
         toast(isEn ? '⚠️ Failed to fetch metadata, download cancelled' : '⚠️ 元数据获取失败，无法写入歌曲标签，已取消下载');
         downloads.delete(id);
@@ -537,10 +549,6 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
         return;
       }
     }
-
-    const job = { ctl: new AbortController(), done: 0, total: 0, statusText: '' };
-    downloads.set(id, job);
-    showDownload(id);
     // 本机下载同样消耗 VPS 出站带宽，纳入每日转存配额（owner/admin 由服务端豁免）
     let localReservationId = null;
     if (!isGofile) {
@@ -628,8 +636,15 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
           signal: job.ctl.signal
         });
         clearInterval(progressTimer);
-        const resJson = await resp.json();
-        if (resJson.status !== 'ok') throw new Error(resJson.error || (isEn ? 'Cloud transfer failed' : '云端转存失败'));
+        const resText = await resp.text();
+        let resJson = null;
+        try { resJson = JSON.parse(resText); } catch {}
+        if (!resp.ok || !resJson || resJson.status !== 'ok' || !resJson.data?.downloadPage) {
+          const errMsg = resJson
+            ? formatParseError(resp.status, { ...resJson, msg: resJson.error || resJson.msg })
+            : (isEn ? `Cloud transfer failed (HTTP ${resp.status})` : `云端转存失败（HTTP ${resp.status}）`);
+          throw new Error(errMsg);
+        }
 
         job.done = 100;
         job.total = 100;
@@ -1062,12 +1077,10 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
       const res = await fetch(`/parse/song/${adamId}`, { signal });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.masterUrl || !Array.isArray(data.variants) || !data.variants.length) {
-        if (data.msg === 'failed to get m3u8' || data.msg?.includes('无资源') || data.msg?.includes('无版权') || res.status === 404 || res.status === 500) {
-          throw new Error(AmI18n.lang === 'en'
-            ? 'This track is unavailable in the resolving server region (Turkey storefront; may be a JP/US regional exclusive).'
-            : '此歌曲在解析服务器账号所属区域（土区）无资源或未上架（可能为日区/美区独占版权），暂无法获取解密音轨');
-        }
-        throw new Error(data.msg || t('song.parseFailedHttp', { status: res.status }));
+        const parseStatus = res.status;
+        const parseData = data;
+        showAlert('error', () => formatParseError(parseStatus, parseData, { isMv: false }));
+        return;
       }
       const base = data.masterUrl.slice(0, data.masterUrl.lastIndexOf('/') + 1);
       hook = !!data.hook;

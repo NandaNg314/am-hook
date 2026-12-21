@@ -23,8 +23,15 @@ export class Core {
   }
 }
 async function json(url, options) {
-  const res = await fetch(url, options); const data = await res.json();
-  if (!res.ok || data.code !== 0) throw new Error(data.msg || `HTTP ${res.status}`);
+  const res = await fetch(url, options);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.code !== 0) {
+    const err = new Error(data.msg || data.error || `HTTP ${res.status}`);
+    err.httpStatus = res.status;
+    err.errorCode = data.errorCode || '';
+    err.rawMsg = data.msg || data.error || '';
+    throw err;
+  }
   return data.data;
 }
 export async function fetchMaster(id, signal) {
@@ -98,7 +105,16 @@ export class Playback {
   async start(id, videoTrack, audioTrack, captionMetadata = []) {
     const signal = this.controller.signal, video = this.video;
     const types = [mime(videoTrack, true), mime(audioTrack, false)];
-    if (!globalThis.MediaSource || types.some(t => !MediaSource.isTypeSupported(t))) throw new Error('Selected codec is not supported by this browser; select another video/audio track or download it.');
+    if (!globalThis.MediaSource) {
+      const err = new Error(globalThis.AmI18n?.t?.('mv.noMsePreview') || '当前浏览器不支持在线 MSE 预览，请直接点击下载或云端转存。');
+      err.errorCode = 'NO_MSE';
+      throw err;
+    }
+    if (types.some(t => !MediaSource.isTypeSupported(t))) {
+      const err = new Error(globalThis.AmI18n?.t?.('mv.codecUnsupported') || 'Selected codec is not supported by this browser; select another video/audio track or download it.');
+      err.errorCode = 'CODEC_UNSUPPORTED';
+      throw err;
+    }
     this.streams = await preparePair(this.core, id, videoTrack, audioTrack, signal);
     this.source = new MediaSource(); this.url = URL.createObjectURL(this.source);
     await event(this.source, 'sourceopen', signal, () => { video.src = this.url; });
@@ -212,27 +228,72 @@ export async function collectGarbage() {
     for (const name of garbage) await root.removeEntry(name).catch(() => {});
   } catch { /* best effort */ }
 }
+/** 不支持 OPFS 可写句柄（如 Safari / iOS 主线程或 HTTP 环境）时的纯内存 Blob 汇总器 */
+class MemorySink {
+  constructor() { this.chunks = []; }
+  async write(chunk) {
+    this.chunks.push(chunk instanceof Uint8Array ? chunk.slice() : new Uint8Array(chunk));
+  }
+  async close() {
+    const blob = new Blob(this.chunks, { type: 'video/mp4' });
+    this.chunks = [];
+    return blob;
+  }
+  async abort() { this.chunks = []; }
+}
+
+/** 探测当前浏览器主线程是否支持 OPFS FileSystemFileHandle.createWritable */
+async function tryOpenOpfsWritable(name) {
+  if (!navigator.storage?.getDirectory) return null;
+  await collectGarbage();
+  let root = null;
+  let unlock = null;
+  let handle = null;
+  try {
+    root = await navigator.storage.getDirectory();
+    const uuid = crypto.randomUUID();
+    const fileName = name || `${PREFIX}${uuid}.fmp4`;
+    unlock = await hold(uuid);
+    handle = await root.getFileHandle(fileName, { create: true });
+    if (typeof handle?.createWritable !== 'function') {
+      await remove(root, fileName);
+      unlock();
+      return null;
+    }
+    const writer = await handle.createWritable();
+    return { root, uuid, fileName, handle, writer, unlock };
+  } catch {
+    if (root && handle) await remove(root, handle.name).catch(() => {});
+    unlock?.();
+    return null;
+  }
+}
+
 // Segment requests kept in flight while earlier segments are decrypted and written in order.
 const PREFETCH = 4;
 export async function downloadMV(id, video, audio, { signal, onProgress, onDefrag, fileName } = {}) {
-  if (!navigator.storage?.getDirectory) throw new Error('OPFS requires HTTPS or localhost and a supported browser');
-  await collectGarbage();
-  const root = await navigator.storage.getDirectory();
-  const uuid = crypto.randomUUID(), fragmented = `${PREFIX}${uuid}.fmp4`, name = `${PREFIX}${uuid}.mp4`;
-  const unlock = await hold(uuid);
-  let handle;
-  try { handle = await root.getFileHandle(fragmented, { create: true }); } catch (e) { unlock(); throw e; }
-  const core = new Core(); let writer, complete = false;
-  const abort = () => core.close(); signal.addEventListener('abort', abort, { once: true });
+  const opfs = await tryOpenOpfsWritable();
+  const useOpfs = !!opfs;
+  const root = opfs?.root || null;
+  const uuid = opfs?.uuid || crypto.randomUUID();
+  const fragmented = opfs?.fileName || `${PREFIX}${uuid}.fmp4`;
+  const name = `${PREFIX}${uuid}.mp4`;
+  const unlock = opfs?.unlock || (() => {});
+  const core = new Core();
+  let writer = useOpfs ? opfs.writer : new MemorySink();
+  let complete = false;
+  const abort = () => core.close();
+  signal.addEventListener('abort', abort, { once: true });
   try {
     signal.throwIfAborted();
-    writer = await handle.createWritable();
     const streams = await preparePair(core, id, video, audio, signal);
     const duration = Math.max(...streams.map(s => s.duration));
-    // The fragmented file and the progressive copy coexist while defragmenting: about twice the output size.
-    const estimate = Number(video['AVERAGE-BANDWIDTH'] || video.BANDWIDTH) / 8 * duration;
-    const { quota, usage } = await navigator.storage.estimate?.() ?? {};
-    if (quota && estimate && quota - (usage || 0) < estimate * 2.1) throw new Error('Not enough OPFS storage quota for this download');
+    if (useOpfs) {
+      // The fragmented file and the progressive copy coexist while defragmenting: about twice the output size.
+      const estimate = Number(video['AVERAGE-BANDWIDTH'] || video.BANDWIDTH) / 8 * duration;
+      const { quota, usage } = await navigator.storage.estimate?.() ?? {};
+      if (quota && estimate && quota - (usage || 0) < estimate * 2.1) throw new Error('Not enough OPFS storage quota for this download');
+    }
     const init = await core.call('muxInit', 'video', 'audio', duration);
     await writer.write(init);
     const queue = streams.flatMap(s => s.segments.map(segment => ({ stream: s, segment })))
@@ -255,19 +316,31 @@ export async function downloadMV(id, video, audio, { signal, onProgress, onDefra
       sequence += moofCount(data); await writer.write(data); bytes += data.length;
       onProgress((i + 1) / queue.length, bytes);
     }
-    signal.throwIfAborted(); await writer.close(); writer = null;
-    // Rewrite the interleaved fragments as a progressive MP4 (ftyp, moov, mdat).
-    onDefrag?.();
-    await core.call('defrag', fragmented, name);
     signal.throwIfAborted();
-    const opfsFile = await (await root.getFileHandle(name)).getFile(); complete = true;
-    const file = new File([opfsFile], fileName || `MV ${id}.mp4`, { type: 'video/mp4' });
-    return { file, dispose: () => remove(root, name).finally(unlock) };
+    if (useOpfs) {
+      await writer.close(); writer = null;
+      // Rewrite the interleaved fragments as a progressive MP4 (ftyp, moov, mdat).
+      onDefrag?.();
+      await core.call('defrag', fragmented, name);
+      signal.throwIfAborted();
+      const opfsFile = await (await root.getFileHandle(name)).getFile(); complete = true;
+      const file = new File([opfsFile], fileName || `MV ${id}.mp4`, { type: 'video/mp4' });
+      return { file, dispose: () => remove(root, name).finally(unlock) };
+    }
+    const fmp4Blob = await writer.close(); writer = null;
+    onDefrag?.();
+    const outBlob = await core.call('defrag', fmp4Blob);
+    signal.throwIfAborted();
+    complete = true;
+    const file = new File([outBlob], fileName || `MV ${id}.mp4`, { type: 'video/mp4' });
+    return { file, dispose: async () => {} };
   } finally {
     signal.removeEventListener('abort', abort); core.close();
     if (writer) await writer.abort().catch(() => {});
-    await remove(root, fragmented);
-    if (!complete) { await remove(root, name); unlock(); }
+    if (useOpfs && root) {
+      await remove(root, fragmented);
+      if (!complete) { await remove(root, name); unlock(); }
+    }
   }
 }
 
@@ -291,7 +364,7 @@ export class DirectPlayback {
   }
 }
 // Streams a progressive MP4 to OPFS (same naming and locks as MV downloads, so collectGarbage covers it);
-// without OPFS (plain-HTTP LAN access) it falls back to an in-memory Blob.
+// without writable OPFS (plain-HTTP LAN access or Safari/iOS main thread) it falls back to an in-memory Blob.
 export async function downloadDirect(url, { signal, onProgress, fileName } = {}) {
   const res = await fetch(url, { signal });
   if (!res.ok || !res.body) throw new Error(`Video HTTP ${res.status}`);
@@ -301,20 +374,21 @@ export async function downloadDirect(url, { signal, onProgress, fileName } = {})
     bytes += chunk.length; onProgress(total ? bytes / total : 0, bytes); controller.enqueue(chunk);
   } });
   const body = res.body.pipeThrough(progress, { signal });
-  if (!navigator.storage?.getDirectory) {
+  const uuid = crypto.randomUUID(), name = `${PREFIX}${uuid}.mp4`;
+  const opfs = await tryOpenOpfsWritable(name);
+  if (!opfs) {
     const file = await new Response(body).blob();
     return { file: new File([file], fileName || 'video.mp4', { type: 'video/mp4' }), dispose: async () => {} };
   }
-  await collectGarbage();
-  const root = await navigator.storage.getDirectory();
-  const uuid = crypto.randomUUID(), name = `${PREFIX}${uuid}.mp4`;
-  const unlock = await hold(uuid);
+  const { root, handle, writer, unlock } = opfs;
   let complete = false;
   try {
     const { quota, usage } = await navigator.storage.estimate?.() ?? {};
-    if (quota && total && quota - (usage || 0) < total * 1.05) throw new Error('Not enough OPFS storage quota for this download');
-    const handle = await root.getFileHandle(name, { create: true });
-    await body.pipeTo(await handle.createWritable(), { signal });
+    if (quota && total && quota - (usage || 0) < total * 1.05) {
+      await writer.abort().catch(() => {});
+      throw new Error('Not enough OPFS storage quota for this download');
+    }
+    await body.pipeTo(writer, { signal });
     const opfsFile = await handle.getFile(); complete = true;
     const file = new File([opfsFile], fileName || 'video.mp4', { type: 'video/mp4' });
     return { file, dispose: () => remove(root, name).finally(unlock) };

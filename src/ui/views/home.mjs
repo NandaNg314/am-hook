@@ -19,6 +19,8 @@ export function mount({ root, signal, player, navigate, onLangChange, toast, loa
     // 支持直接粘贴 Apple Music 手机端带文案的分享内容（如 "Listen to ... https://music.apple.com/..."）
     const extracted = value.match(/https?:\/\/music\.apple\.com\/[^\s"'<>]+/i);
     if (extracted) value = extracted[0];
+    // 剥离手机端分享文案尾部常见中英文标点与括号（如 。、、）】【 等）
+    value = value.replace(/[.,;:!?)\]}>。，、；：！？）】》」』"'`]+$/g, '');
     let url;
     try { url = new URL(value); } catch { return null; }
     if (!/(^|\.)music\.apple\.com$/i.test(url.hostname)) return null;
@@ -76,7 +78,7 @@ export function mount({ root, signal, player, navigate, onLangChange, toast, loa
       const groupTitles = card.querySelectorAll('.options-group-title');
       const localLabel = card.querySelector('#mode-local')?.closest('label')?.querySelector('.radio-text');
       const gofileLabel = card.querySelector('#mode-gofile')?.closest('label')?.querySelector('.radio-text');
-      const embedLabel = card.querySelector('#opt-embed-metadata')?.closest('label')?.querySelector('.checkbox-text');
+      const embedLabel = card.querySelector('#opt-embed-lyrics')?.closest('label')?.querySelector('.checkbox-text');
       const lrcLabel = card.querySelector('#opt-download-lrc')?.closest('label')?.querySelector('.checkbox-text');
       if (titleEl) titleEl.textContent = isEn ? 'Download Preferences' : '下载偏好设置';
       if (liveTextEl) liveTextEl.textContent = isEn ? 'Active · Syncs everywhere' : '已生效 · 全站同步';
@@ -86,7 +88,7 @@ export function mount({ root, signal, player, navigate, onLangChange, toast, loa
           : '选择会立即保存，并同步到所有歌曲、专辑、歌单页面 —— 在任意页面点下载都会按这里的设置执行。';
       }
       if (groupTitles[0]) groupTitles[0].textContent = isEn ? 'Delivery Target' : '交付目标';
-      if (groupTitles[1]) groupTitles[1].textContent = isEn ? 'Track Enhancements' : '歌曲增强';
+      if (groupTitles[1]) groupTitles[1].textContent = isEn ? 'Lyrics & Metadata' : '歌词与元数据';
       if (localLabel) {
         const s = localLabel.querySelector('strong');
         const sm = localLabel.querySelector('small');
@@ -99,8 +101,8 @@ export function mount({ root, signal, player, navigate, onLangChange, toast, loa
         if (s) s.textContent = isEn ? 'Gofile Cloud Transfer' : 'Gofile 云端转存';
         if (sm) sm.textContent = isEn ? 'Packaged & uploaded to Gofile cloud, zero local disk usage · Counts toward daily quota' : '打包生成单 ZIP 上传网盘，免本地占用 · 计入每日转存配额';
       }
-      if (embedLabel) embedLabel.textContent = isEn ? 'Embed clean metadata & cover art' : '内嵌纯净元数据与封面';
-      if (lrcLabel) lrcLabel.textContent = isEn ? 'Save external lyrics file alongside audio' : '同步保存外挂歌词文件';
+      if (embedLabel) embedLabel.textContent = isEn ? 'Embed synced lyrics (metadata & cover always embedded)' : '内嵌同步歌词（元数据与封面始终纯净内嵌）';
+      if (lrcLabel) lrcLabel.textContent = isEn ? 'Save external lyrics file (.lrc)' : '同步保存外挂歌词文件 (.lrc)';
     }
     const quotaNotice = root.querySelector('#quota-notice .quota-text strong');
     if (quotaNotice) {
@@ -108,11 +110,12 @@ export function mount({ root, signal, player, navigate, onLangChange, toast, loa
     }
     if (quotaText) {
       if (lastQuotaData) {
+        const maxLimit = Number(lastQuotaData.max) || 200;
         quotaText.textContent = lastQuotaData.unlimited
           ? (isEn ? 'Admin session detected — unlimited daily transfers.' : '当前身份为管理员，无每日转存数量限制。')
           : (isEn
-              ? `Daily limit: 200 tracks per 24h (resets at 00:00 UTC+8). Used today: ${lastQuotaData.used}, remaining: ${lastQuotaData.remaining}. Both cloud transfer and local download share this quota.`
-              : `网页端每次 24h 内限转存 200 首曲目（北京时间 00:00 重置）。今日已用 ${lastQuotaData.used} 首，剩余 ${lastQuotaData.remaining} 首。云端转存与本机批量下载均计入配额（本机下载消耗服务器出站带宽），开始前会自动校验剩余配额，不足时直接拦截。`);
+              ? `Daily limit: ${maxLimit} tracks per 24h (resets at 00:00 UTC+8). Used today: ${lastQuotaData.used}, remaining: ${lastQuotaData.remaining}. Both cloud transfer and local download share this quota.`
+              : `网页端每人每日限转存 ${maxLimit} 首曲目（北京时间 00:00 重置）。今日已用 ${lastQuotaData.used} 首，剩余 ${lastQuotaData.remaining} 首。云端转存与本机批量下载均计入配额（本机下载消耗服务器出站带宽），开始前会自动校验剩余配额，不足时直接拦截。`);
       } else {
         quotaText.textContent = isEn
           ? 'Web users can transfer up to 200 tracks per day (resets at 00:00 UTC+8). Remaining quota is checked automatically before batch transfers.'
@@ -126,7 +129,7 @@ export function mount({ root, signal, player, navigate, onLangChange, toast, loa
   // 绑定首页「下载偏好设置」卡片，与单曲/专辑/歌单页的 localStorage 开关实时双向同步
   const modeLocalEl = root.querySelector('#mode-local');
   const modeGofileEl = root.querySelector('#mode-gofile');
-  const optEmbedEl = root.querySelector('#opt-embed-metadata');
+  const optEmbedLyricsEl = root.querySelector('#opt-embed-lyrics');
   const optLrcEl = root.querySelector('#opt-download-lrc');
   const liveHintEl = root.querySelector('[data-options-live-hint]');
 
@@ -150,22 +153,21 @@ export function mount({ root, signal, player, navigate, onLangChange, toast, loa
     modeLocalEl.addEventListener('change', syncMode);
     modeGofileEl.addEventListener('change', syncMode);
   }
-  if (optEmbedEl) {
+  if (optEmbedLyricsEl) {
     const curFmt = localStorage.getItem('am_lyrics_fmt') || 'lrc';
-    optEmbedEl.checked = curFmt !== 'off';
-    optEmbedEl.addEventListener('change', () => {
-      if (!optEmbedEl.checked) {
+    optEmbedLyricsEl.checked = curFmt !== 'off';
+    optEmbedLyricsEl.addEventListener('change', () => {
+      if (!optEmbedLyricsEl.checked) {
         localStorage.setItem('am_lyrics_fmt', 'off');
-      } else if (localStorage.getItem('am_lyrics_fmt') === 'off') {
+      } else if (localStorage.getItem('am_lyrics_fmt') === 'off' || !localStorage.getItem('am_lyrics_fmt')) {
         localStorage.setItem('am_lyrics_fmt', 'lrc');
       }
       flashLiveHint();
     });
   }
   if (optLrcEl) {
-    if (localStorage.getItem('am_save_lrc') !== null) {
-      optLrcEl.checked = localStorage.getItem('am_save_lrc') === 'true';
-    }
+    // 默认关闭（与 song/album/playlist 读取 `am_save_lrc === 'true'` 保持 100% 一致）
+    optLrcEl.checked = localStorage.getItem('am_save_lrc') === 'true';
     optLrcEl.addEventListener('change', () => {
       localStorage.setItem('am_save_lrc', String(optLrcEl.checked));
       flashLiveHint();
@@ -586,6 +588,7 @@ export function mount({ root, signal, player, navigate, onLangChange, toast, loa
         more.hidden = !group.next;
       } catch (error) {
         if (error.name === 'AbortError') return;
+        toast(t('search.loadMoreFailed', { msg: error.message || 'Unknown error' }));
       }
       more.disabled = false;
     });

@@ -1,0 +1,9 @@
+[package]
+name = "cenc-tool"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+
+[dependencies]
+am-media = { path = "../am-media" }
+base64 = "0.22"

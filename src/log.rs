@@ -35,10 +35,26 @@ pub fn init() {
 #[derive(Clone)]
 pub struct LogNote(pub String);
 
+/// 处理函数显式指定的请求日志级别（如可预期的 422 单文件回退记为 `INFO` 而非 `WARN`）
+#[derive(Clone, Copy)]
+pub struct LogLevel(pub Level);
+
 /// 给响应附加 [`LogNote`]
 pub fn note<B>(mut response: Response<B>, note: impl Into<String>) -> Response<B> {
     response.extensions_mut().insert(LogNote(note.into()));
     response
+}
+
+/// 给响应附加 [`LogNote`] 并指定输出级别
+pub fn note_with_level<B>(mut response: Response<B>, level: Level, note: impl Into<String>) -> Response<B> {
+    response.extensions_mut().insert(LogNote(note.into()));
+    response.extensions_mut().insert(LogLevel(level));
+    response
+}
+
+/// 给响应附加 [`LogNote`] 并强制以 `INFO` 级别记录访问日志
+pub fn note_info<B>(response: Response<B>, note: impl Into<String>) -> Response<B> {
+    note_with_level(response, Level::INFO, note)
 }
 
 /// 请求日志中间件
@@ -53,6 +69,7 @@ pub async fn access_log(request: Request, next: Next) -> Response {
     let elapsed = started.elapsed();
     let status = response.status();
     let note = response.extensions_mut().remove::<LogNote>().map(|n| n.0);
+    let override_level = response.extensions_mut().remove::<LogLevel>().map(|l| l.0);
     let entry = describe(&path, &query);
     let mut line = format!("{} {:<4} {:<9} {}", status.as_u16(), method.as_str(), entry.kind, entry.detail);
     if let Some(note) = note.filter(|n| !n.is_empty()) {
@@ -62,7 +79,7 @@ pub async fn access_log(request: Request, next: Next) -> Response {
     line.push_str(" · ");
     line.push_str(&format_elapsed(elapsed));
 
-    match level(status, entry.quiet) {
+    match override_level.unwrap_or_else(|| level(status, entry.quiet)) {
         Level::WARN => warn!("{line}"),
         Level::INFO => info!("{line}"),
         _ => debug!("{line}"),
@@ -70,9 +87,14 @@ pub async fn access_log(request: Request, next: Next) -> Response {
     response
 }
 
-/// 5xx 与非 404 的 4xx 为 warn；quiet 请求（含 favicon 等无关路径）的 4xx 仍只在 debug 输出
+/// 5xx 与非常规 4xx 为 warn；404 与 422（单文件 M4P 回退等预期业务响应）为 info；
+/// quiet 请求（含 favicon 等无关路径）的 4xx 仍只在 debug 输出
 fn level(status: StatusCode, quiet: bool) -> Level {
-    if status.is_server_error() || (!quiet && status.is_client_error() && status != StatusCode::NOT_FOUND) {
+    if status.is_server_error()
+        || (!quiet
+            && status.is_client_error()
+            && !matches!(status, StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY))
+    {
         Level::WARN
     } else if quiet {
         Level::DEBUG
@@ -456,5 +478,6 @@ mod tests {
         }
         assert_eq!(level(StatusCode::OK, describe("/status", "").quiet), Level::DEBUG);
         assert_eq!(level(StatusCode::BAD_GATEWAY, true), Level::WARN);
+        assert_eq!(level(StatusCode::UNPROCESSABLE_ENTITY, false), Level::INFO);
     }
 }

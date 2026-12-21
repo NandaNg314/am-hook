@@ -35,6 +35,7 @@ import { fileURLToPath } from 'node:url';
 import gofileUploader from './utils/gofileUploader.js';
 import { parseMvMaster, buildMvPresets } from './utils/mvTransfer.mjs';
 import { MEDIA_CARD_WIDGET_HTML, encodeWidgetState } from './utils/tgWidgets.mjs';
+import { postMultipartFileStream } from './utils/streamZip.mjs';
 
 const { createZipArchive } = gofileUploader;
 
@@ -2083,7 +2084,7 @@ function sanitizeLocalName(name, maxBytes = 150) {
     .trim();
   if (!cleaned || cleaned === '.' || cleaned === '..') return 'file';
 
-  const extMatch = cleaned.match(/(\.(?:m4a|mp3|flac|zip|lrc|ttml|jpg|jpeg|png|txt|log))$/i);
+  const extMatch = cleaned.match(/(\.(?:m4a|mp3|flac|mp4|m4v|mov|zip|lrc|ttml|jpg|jpeg|png|txt|log))$/i);
   const ext = extMatch ? extMatch[1] : '';
   const stemRaw = ext ? cleaned.slice(0, cleaned.length - ext.length).trim() : cleaned;
   const stem = stemRaw || 'file';
@@ -2501,7 +2502,223 @@ async function sendDocumentBatchToGroup(items) {
 const TG_MAX_FILE_BYTES = 2000 * 1024 * 1024;
 
 /**
- * 直传本地文件到 Gofile（流式 openAsBlob，零内存占用）：用于 >2000MB 超限文件自动降级兜底。
+ * 统一后端转存/解析错误分类器（与 Hiro / Rust / am-cloud 语义化 HTTP 状态码及 errorCode 100% 对齐）。
+ * 严禁把 500/502/超时/限流甩锅给「土耳其区没有资源」。
+ */
+function classifyTransferError(errOrJson, httpStatus = 0) {
+  const isObj = errOrJson && typeof errOrJson === 'object';
+  const status = Number(httpStatus || (isObj ? (errOrJson.httpStatus || errOrJson.status) : 0)) || 0;
+  const code = String(isObj ? (errOrJson.errorCode || '') : '').trim().toUpperCase();
+  const existingCategory = String(isObj ? (errOrJson.category || '') : '').trim().toUpperCase();
+  const rawMessage = String(
+    isObj
+      ? (errOrJson.rawMessage || errOrJson.error || errOrJson.msg || errOrJson.message || '')
+      : (errOrJson ?? '')
+  ).trim();
+  const errName = isObj ? String(errOrJson.name || '') : '';
+
+  const makeResult = (category, retryable, zhMsg, enMsg) => ({
+    category,
+    errorCode: code || (category !== 'OTHER' ? category : ''),
+    httpStatus: status,
+    retryable,
+    rawMessage,
+    userMessage: (isEn = false) => (isEn ? enMsg : zhMsg)
+  });
+
+  if (existingCategory === 'REGION_UNAVAILABLE' || status === 451 || code === 'REGION_UNAVAILABLE') {
+    return makeResult(
+      'REGION_UNAVAILABLE',
+      false,
+      '我们当前土耳其区账号没有这个资源',
+      'This item is not available in our Turkey storefront account.'
+    );
+  }
+  if (
+    existingCategory === 'MEDIA_TYPE_MV' ||
+    code === 'MEDIA_TYPE_MV' ||
+    (status === 422 && /music[- ]?video|\bMV\b/i.test(rawMessage))
+  ) {
+    return makeResult(
+      'MEDIA_TYPE_MV',
+      false,
+      '该条目是 MV 视频（非音频），请使用 MV 页面或 /mv 单独下载',
+      'This item is a Music Video (not audio). Please download it separately via /mv or the MV page.'
+    );
+  }
+  if (existingCategory === 'CLASSIC_M4P_ONLY' || code === 'CLASSIC_M4P_ONLY') {
+    return makeResult(
+      'CLASSIC_M4P_ONLY',
+      false,
+      '该单曲仅提供单文件 M4P 资产（需走云端转存或 Widevine 回退）',
+      'This track is only offered as a single-file M4P asset (requires cloud transfer or Widevine fallback).'
+    );
+  }
+  if (existingCategory === 'UPSTREAM_RATE_LIMITED' || status === 429 || code === 'UPSTREAM_RATE_LIMITED') {
+    return makeResult(
+      'UPSTREAM_RATE_LIMITED',
+      true,
+      'Apple 接口临时限流，请稍后再试',
+      'Apple Music API is temporarily rate-limiting requests. Please try again later.'
+    );
+  }
+  if (
+    existingCategory === 'SESSION_EXPIRED' ||
+    code === 'SESSION_EXPIRED' ||
+    (status === 503 && /session|会话|token|auth|login/i.test(rawMessage))
+  ) {
+    return makeResult(
+      'SESSION_EXPIRED',
+      false,
+      '解析账号会话异常，请联系站长',
+      'Resolving account session error. Please contact the admin.'
+    );
+  }
+  if (
+    existingCategory === 'UPSTREAM_TIMEOUT' ||
+    status === 504 ||
+    code === 'UPSTREAM_TIMEOUT' ||
+    errName === 'TimeoutError' ||
+    /timeout|timed out|ETIMEDOUT|aborted due to timeout/i.test(rawMessage)
+  ) {
+    return makeResult(
+      'UPSTREAM_TIMEOUT',
+      true,
+      '请求超时，请稍后重试',
+      'Request timed out. Please try again later.'
+    );
+  }
+
+  const fallbackZh = rawMessage || (status >= 400 ? `服务返回异常 (HTTP ${status})` : '下载或系统处理异常');
+  const fallbackEn = rawMessage || (status >= 400 ? `Service error (HTTP ${status})` : 'Download or system error');
+  return makeResult('OTHER', true, fallbackZh, fallbackEn);
+}
+
+/** 构造携带语义化分类属性的 Error，确保跨层 catch 不丢失 errorCode 与 httpStatus */
+function makeTransferError(resJson, httpStatus, isEn = false) {
+  const info = classifyTransferError(resJson || {}, httpStatus);
+  const err = new Error(info.userMessage(isEn));
+  err.category = info.category;
+  err.errorCode = info.errorCode;
+  err.httpStatus = info.httpStatus;
+  err.retryable = info.retryable;
+  err.rawMessage = info.rawMessage;
+  return err;
+}
+
+/**
+ * 将跳过曲目按 3 类清晰拆分为用户可读的 HTML 摘要：
+ * 🚫 土耳其区账号无资源 / 🎬 专辑内附赠 MV 视频 / ⚠️ 下载或系统错误
+ */
+function formatSkippedTracksSummary(skippedTracks, isEn = false) {
+  if (!Array.isArray(skippedTracks) || !skippedTracks.length) return '';
+  const regionList = [];
+  const mvList = [];
+  const otherList = [];
+  for (const item of skippedTracks) {
+    const cat = item?.category || classifyTransferError(item?.error || '', item?.httpStatus || 0).category;
+    if (cat === 'REGION_UNAVAILABLE') regionList.push(item);
+    else if (cat === 'MEDIA_TYPE_MV') mvList.push(item);
+    else otherList.push(item);
+  }
+  const MAX_SHOW = 10;
+  const formatNames = (list, withReason = false) => {
+    const lines = list.slice(0, MAX_SHOW).map((s) => {
+      const name = escapeHtml(s.track?.name || s.track || (isEn ? 'Unknown' : '未知曲目'));
+      if (!withReason) return `• ${name}`;
+      const reason = String(s.error || (isEn ? 'system error' : '系统错误')).split('\n')[0].slice(0, 120);
+      return `• ${name} — ${escapeHtml(reason)}`;
+    });
+    if (list.length > MAX_SHOW) {
+      lines.push(isEn ? `• …and ${list.length - MAX_SHOW} more` : `• …及其他 ${list.length - MAX_SHOW} 首`);
+    }
+    return lines.join('\n');
+  };
+
+  const sections = [];
+  if (regionList.length) {
+    sections.push(
+      isEn
+        ? `🚫 <b>Not available in our Turkey storefront account (${regionList.length}):</b>\n${formatNames(regionList, false)}`
+        : `🚫 <b>土耳其区账号无资源（${regionList.length} 首）：</b>\n${formatNames(regionList, false)}`
+    );
+  }
+  if (mvList.length) {
+    sections.push(
+      isEn
+        ? `🎬 <b>Bonus Music Videos (${mvList.length}, send /mv to download separately):</b>\n${formatNames(mvList, false)}`
+        : `🎬 <b>专辑内附赠 MV 视频（${mvList.length} 首，请发 /mv 单独下载）：</b>\n${formatNames(mvList, false)}`
+    );
+  }
+  if (otherList.length) {
+    sections.push(
+      isEn
+        ? `⚠️ <b>Download / System Errors (${otherList.length}):</b>\n${formatNames(otherList, true)}`
+        : `⚠️ <b>下载/系统错误（${otherList.length} 首）：</b>\n${formatNames(otherList, true)}`
+    );
+  }
+  return sections.length ? `\n\n${sections.join('\n\n')}` : '';
+}
+
+/**
+ * 全辑 0 首成功时的精准错误摘要：
+ * 仅当 100% 是 REGION_UNAVAILABLE 时才归因为土耳其区账号未上架；
+ * 若存在系统/网络/限流/会话/解密错误，如实报出真实原因。
+ */
+function buildAllFailedAlbumMessage(skippedTracks, typeLabel, isEn = false) {
+  const list = Array.isArray(skippedTracks) ? skippedTracks : [];
+  const labelLower = String(typeLabel || (isEn ? 'Album' : '专辑')).toLowerCase();
+  if (!list.length) {
+    return isEn
+      ? `No tracks could be downloaded from this ${labelLower}.`
+      : `该${typeLabel}暂无可下载的曲目。`;
+  }
+  const regionList = [];
+  const mvList = [];
+  const otherList = [];
+  for (const s of list) {
+    const cat = s?.category || classifyTransferError(s?.error || '', s?.httpStatus || 0).category;
+    if (cat === 'REGION_UNAVAILABLE') regionList.push(s);
+    else if (cat === 'MEDIA_TYPE_MV') mvList.push(s);
+    else otherList.push(s);
+  }
+  if (regionList.length === list.length) {
+    return isEn
+      ? `All tracks in this ${labelLower} are not available in our Turkey storefront account.`
+      : `该${typeLabel}全部曲目在我们土耳其区账号均未上架。`;
+  }
+  if (mvList.length === list.length) {
+    return isEn
+      ? `All items in this ${labelLower} are Music Videos. Please use /mv to download them separately.`
+      : `该${typeLabel}内全部条目均为 MV 视频，请使用 /mv 单独下载。`;
+  }
+  if (otherList.length === 0) {
+    return isEn
+      ? `No downloadable audio tracks in this ${labelLower} (${regionList.length} not available in our Turkey account, ${mvList.length} bonus MV — use /mv).`
+      : `该${typeLabel}暂无可下载音频（土耳其区账号无资源 ${regionList.length} 首，附赠 MV ${mvList.length} 首请发 /mv 单独下载）。`;
+  }
+  const uniqueReasons = [...new Set(otherList.map((s) => String(s.error || '').split('\n')[0].trim()).filter(Boolean))].slice(0, 2);
+  const reasonStr = uniqueReasons.join(' / ') || (isEn ? 'unknown system error' : '未知系统错误');
+  const parts = [];
+  if (otherList.length) parts.push(isEn ? `${otherList.length} download/system error(s): ${reasonStr}` : `下载/系统错误 ${otherList.length} 首（${reasonStr}）`);
+  if (regionList.length) parts.push(isEn ? `${regionList.length} unavailable in Turkey account` : `土耳其区无资源 ${regionList.length} 首`);
+  if (mvList.length) parts.push(isEn ? `${mvList.length} bonus MV` : `附赠 MV ${mvList.length} 首`);
+  return isEn
+    ? `Failed to download this ${labelLower}: ${parts.join('; ')}.`
+    : `该${typeLabel}下载失败：${parts.join('，')}。`;
+}
+
+/** 校验 TG 综合关键词搜索输入：支持单字中文/CJK 歌名，屏蔽纯标点与单字母 ASCII 噪音 */
+function isValidSearchQuery(text) {
+  const s = String(text || '').trim();
+  if (!s || s.startsWith('/') || /^https?:\/\//i.test(s) || s.length > 80) return false;
+  if (!/[A-Za-z0-9\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af]/.test(s)) return false;
+  if (/[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af]/.test(s)) return s.length >= 1;
+  return s.length >= 2;
+}
+
+/**
+ * 直传本地文件到 Gofile（零堆纯流式 postMultipartFileStream）：用于 >2000MB 超限文件自动降级兜底。
  */
 async function uploadLocalFileToGofile(filePath, fileName, { folderId = null, token = null } = {}) {
   const absPath = path.resolve(filePath);
@@ -2520,18 +2737,19 @@ async function uploadLocalFileToGofile(filePath, fileName, { folderId = null, to
   for (let i = 0; i < Math.min(2, servers.length); i++) {
     const srv = servers[i];
     try {
-      const form = new FormData();
-      const mime = safeName.toLowerCase().endsWith('.zip') ? 'application/zip' : 'application/octet-stream';
-      const blob = await fs.openAsBlob(absPath, { type: mime });
-      form.append('file', blob, safeName);
-      if (folderId) form.append('folderId', folderId);
-      if (token) form.append('token', token);
-      const upRes = await fetch(`https://${srv}.gofile.io/contents/uploadfile`, {
-        method: 'POST',
-        body: form,
-        signal: AbortSignal.timeout(600000)
+      const fields = {};
+      if (folderId) fields.folderId = folderId;
+      if (token) fields.token = token;
+      const mime = safeName.toLowerCase().endsWith('.zip')
+        ? 'application/zip'
+        : (/\.(?:mp4|m4v|mov)$/i.test(safeName) ? 'video/mp4' : 'application/octet-stream');
+      const upRes = await postMultipartFileStream(`https://${srv}.gofile.io/contents/uploadfile`, absPath, {
+        fileName: safeName,
+        fields,
+        mimeType: mime,
+        timeoutMs: 600000
       });
-      const text = await upRes.text();
+      const text = upRes.text;
       let upData;
       try {
         upData = JSON.parse(text);
@@ -2732,12 +2950,14 @@ async function unifiedSendMedia({
 }
 
 // ==================== 任务级全局时间顺序排队器 (BotTaskQueue) ====================
-// 严格按顺序串行执行：前序任务（无论是单曲还是整张专辑）彻底处理交付后，才处理下一个用户的请求！
+// 默认并发上限 2（支持 BOT_TASK_CONCURRENCY 覆写），防止单个 4K MV 堵死全站音频用户；
+// 队列位置更新全异步并发且带状态/版本号守卫，绝不阻塞任务启动，也绝不把已启动任务覆写回「排队中」。
 class BotTaskQueue {
-  constructor(concurrency = 1) {
-    this.concurrency = concurrency;
+  constructor(concurrency = 2, { notifyFn = null } = {}) {
+    this.concurrency = Math.max(1, Number(concurrency) || 2);
     this.queue = [];
     this.runningCount = 0;
+    this.notifyFn = notifyFn;
   }
 
   get isBusy() {
@@ -2757,12 +2977,15 @@ class BotTaskQueue {
         taskFn,
         resolve,
         reject,
+        state: 'queued',
+        notifySeq: 0,
+        inFlightNotify: null,
         notified: !isQueued,
         enqueuedAt: Date.now(),
         isPriority
       };
 
-      // 单曲智能高优先插队：单曲任务优先插在排队中所有全辑任务之前，避免单曲点歌被大专辑阻塞
+      // 单曲智能高优先插队：单曲任务优先插在排队中所有全辑/MV 任务之前，避免单曲点歌被大任务阻塞
       if (isPriority && this.queue.length > 0) {
         const firstAlbumIndex = this.queue.findIndex(it => !it.isPriority);
         if (firstAlbumIndex !== -1) {
@@ -2775,30 +2998,57 @@ class BotTaskQueue {
       }
 
       if (isQueued) {
-        this._updateQueueNotifications();
+        this._notifyQueuePositions(this.queue.slice(), { onlyUnnotified: true });
       }
       this._processNext();
     });
   }
 
-  async _updateQueueNotifications() {
-    for (let i = 0; i < this.queue.length; i++) {
-      const item = this.queue[i];
-      if (item.meta.chatId && item.meta.messageId && !item.notified) {
-        item.notified = true;
-        const pos = i + 1;
-        const isEn = getUserLang(item.meta.chatId) === 'en';
-        try {
-          await tgCall('editMessageText', {
-            chat_id: item.meta.chatId,
-            message_id: item.meta.messageId,
-            text: isEn
-              ? `⏳ <b>Added to global download queue (Position #${pos})</b>\nAnother task is currently in progress. Tasks run in strict FIFO order to keep bandwidth stable—yours will start automatically as soon as the queue clears.`
-              : `⏳ <b>已加入全局下载队列 (排在第 ${pos} 位)</b>\n当前有其他任务正在下载处理中。为保护服务器负载与带宽稳定，系统严格按先后顺序执行，前面的任务完成后将立即自动开始您的下载，请耐心稍候...`,
-            parse_mode: 'HTML'
-          });
-        } catch {}
+  _sendPositionEdit(item, pos, isUpdate) {
+    if (!item || item.state !== 'queued' || !item.meta?.chatId || !item.meta?.messageId) {
+      return Promise.resolve();
+    }
+    const seq = ++item.notifySeq;
+    const isEn = getUserLang(item.meta.chatId) === 'en';
+    const text = isUpdate
+      ? (isEn
+          ? `⏳ <b>Queue updated (Moved up to #${pos})</b>\nWaiting for preceding tasks to finish, your transfer will start shortly...`
+          : `⏳ <b>下载队列更新 (当前前进至第 ${pos} 位)</b>\n正在等待前序任务完成，即将开始处理您的转存...`)
+      : (isEn
+          ? `⏳ <b>Added to global download queue (Position #${pos})</b>\nAnother task is currently in progress. Tasks run in order to keep bandwidth stable—yours will start automatically as soon as a slot opens.`
+          : `⏳ <b>已加入全局下载队列 (排在第 ${pos} 位)</b>\n当前有其他任务正在下载处理中。为保护服务器负载与带宽稳定，系统按序调度执行，有空闲槽位时将立即自动开始您的下载，请耐心稍候...`);
+
+    const p = Promise.resolve().then(async () => {
+      // 发包前二次状态/版本号守卫：若任务已开始运行或已有更新的位次通知，立即放弃，防覆写回「排队中」
+      if (item.state !== 'queued' || item.notifySeq !== seq) return;
+      if (this.notifyFn) {
+        await this.notifyFn(item, pos, text, isUpdate);
+        return;
       }
+      await tgCall('editMessageText', {
+        chat_id: item.meta.chatId,
+        message_id: item.meta.messageId,
+        text,
+        parse_mode: 'HTML'
+      });
+    }).catch(() => {}).finally(() => {
+      if (item.inFlightNotify === p) item.inFlightNotify = null;
+    });
+    item.inFlightNotify = p;
+    return p;
+  }
+
+  _notifyQueuePositions(snapshot, { onlyUnnotified = false } = {}) {
+    const tasks = [];
+    for (let i = 0; i < snapshot.length; i++) {
+      const item = snapshot[i];
+      if (!item || item.state !== 'queued') continue;
+      if (onlyUnnotified && item.notified) continue;
+      item.notified = true;
+      tasks.push(this._sendPositionEdit(item, i + 1, !onlyUnnotified));
+    }
+    if (tasks.length) {
+      void Promise.allSettled(tasks);
     }
   }
 
@@ -2808,31 +3058,34 @@ class BotTaskQueue {
     }
 
     const item = this.queue.shift();
+    item.state = 'running';
+    item.notifySeq++; // 作废该任务任何尚未发出的排队提示
     this.runningCount++;
 
-    // 更新后续排队用户的最新位次
-    for (let i = 0; i < this.queue.length; i++) {
-      const remaining = this.queue[i];
-      if (remaining.meta.chatId && remaining.meta.messageId) {
-        const newPos = i + 1;
-        const isEn = getUserLang(remaining.meta.chatId) === 'en';
-        try {
-          await tgCall('editMessageText', {
-            chat_id: remaining.meta.chatId,
-            message_id: remaining.meta.messageId,
-            text: isEn
-              ? `⏳ <b>Queue updated (Moved up to #${newPos})</b>\nWaiting for preceding tasks to finish, your transfer will start shortly...`
-              : `⏳ <b>下载队列更新 (当前前进至第 ${newPos} 位)</b>\n正在等待前序任务完成，即将开始处理您的转存...`,
-            parse_mode: 'HTML'
-          });
-        } catch {}
-      }
+    // 异步非阻塞并发刷新剩余排队者位次，绝不阻塞当前任务启动
+    if (this.queue.length > 0) {
+      this._notifyQueuePositions(this.queue.slice(), { onlyUnnotified: false });
+    }
+
+    // 若当前任务自身刚刚有一条「排队中」编辑请求仍在飞行，最多等 400ms 让其先落袋，防迟到覆写回「排队中」
+    if (item.inFlightNotify) {
+      await Promise.race([
+        item.inFlightNotify,
+        new Promise((r) => setTimeout(r, 400))
+      ]).catch(() => {});
+    }
+
+    // 若仍有空闲槽位，继续拉起下一条任务以跑满并发上限
+    if (this.runningCount < this.concurrency && this.queue.length > 0) {
+      setImmediate(() => this._processNext());
     }
 
     try {
       const res = await item.taskFn();
+      item.state = 'done';
       item.resolve(res);
     } catch (err) {
+      item.state = 'done';
       item.reject(err);
     } finally {
       this.runningCount--;
@@ -2841,7 +3094,8 @@ class BotTaskQueue {
   }
 }
 
-const botTaskQueue = new BotTaskQueue(1);
+const BOT_TASK_CONCURRENCY = Math.max(1, parseInt(process.env.BOT_TASK_CONCURRENCY || '2', 10) || 2);
+const botTaskQueue = new BotTaskQueue(BOT_TASK_CONCURRENCY);
 
 // ==================== Apple Music 元数据解析 ====================
 function parseAppleMusicUrl(text) {
@@ -2884,13 +3138,21 @@ function parseAppleMusicUrl(text) {
     };
   }
 
-  // 5. 歌单链接: /playlist/.../pl.xxx 或个人歌单 pl.u-xxx
-  const plMatch = str.match(/(?:music\.apple\.com\/(?:([a-z]{2})\/)?playlist\/(?:[^/?#\s]+\/)?|)(pl\.[a-zA-Z0-9_\-]+)/i);
-  if (plMatch) {
+  // 5. 歌单链接: 要求包含 music.apple.com/ 域名边界，或独立整行的 pl.<id>（防止普通文本如 impl.js / pl.txt 误判）
+  const plUrlMatch = str.match(/music\.apple\.com\/(?:([a-z]{2})\/)?playlist\/(?:[^/?#\s]+\/)?(pl\.[a-zA-Z0-9_-]+)/i);
+  if (plUrlMatch) {
     return {
       type: 'playlist',
-      storefront: plMatch[1] || 'hk',
-      playlistId: plMatch[2]
+      storefront: plUrlMatch[1] || 'hk',
+      playlistId: plUrlMatch[2]
+    };
+  }
+  const plBareMatch = str.match(/^(pl\.[a-zA-Z0-9_-]{6,})$/i);
+  if (plBareMatch) {
+    return {
+      type: 'playlist',
+      storefront: 'hk',
+      playlistId: plBareMatch[1]
     };
   }
 
@@ -2968,9 +3230,11 @@ async function searchMusicVideos(term, isEn = false, limit = 8) {
     }
   };
 
+  // tr 区仅支持 en-GB（传 l=zh-Hans-CN 会 400 导致 trList 恒空并误回退出一堆土区无版权港区 MV）
+  // 中文模式固定查 tr?l=en-GB 保障版权准确，并发查 hk?l=zh-Hant-HK 按 ID 映射简体中文标题
   const [trList, hkList] = isEn
     ? [await fetchOne('tr', 'en-GB'), []]
-    : await Promise.all([fetchOne('tr', 'zh-Hans-CN'), fetchOne('hk', 'zh-Hant-HK')]);
+    : await Promise.all([fetchOne('tr', 'en-GB'), fetchOne('hk', 'zh-Hant-HK')]);
 
   const hkById = new Map();
   for (const item of hkList) {
@@ -3104,7 +3368,17 @@ async function fetchMvDetails(mvId, storefront = 'hk', userLang = 'zh') {
     });
     const j = await r.json().catch(() => null);
     if (!r.ok || !j || j.code !== 0 || !j.data?.masterBody) {
-      throw new Error(j?.msg || (isEn ? `MV unavailable in account region (HTTP ${r.status})` : `当前账号地区暂无该 MV 资源 (HTTP ${r.status})`));
+      const info = classifyTransferError(j || {}, r.status);
+      if (info.category === 'REGION_UNAVAILABLE') {
+        const err = new Error(isEn
+          ? 'This music video is not available in our Turkey storefront account.'
+          : '我们当前土耳其区账号没有这支 MV');
+        err.category = 'REGION_UNAVAILABLE';
+        err.errorCode = 'REGION_UNAVAILABLE';
+        err.httpStatus = r.status;
+        throw err;
+      }
+      throw makeTransferError(j || { msg: `HTTP ${r.status}` }, r.status, isEn);
     }
     const master = parseMvMaster(j.data.masterBody, j.data.masterUrl);
     const presets = buildMvPresets(master).slice(0, 5);
@@ -3137,11 +3411,11 @@ function buildMvCard(mvData, userLang = 'zh') {
     kb.push([
       {
         text: `${hasTgCache ? '⚡' : '🎬'} ${label} · ${isEn ? 'TG Video' : '直发 TG'}`,
-        callback_data: `mv_dl:tg:${i}`
+        callback_data: `mv_dl:tg:${i}:${mvData.mvId}`
       },
       {
         text: `☁️ ${label} · Gofile`,
-        callback_data: `mv_dl:gofile:${i}`
+        callback_data: `mv_dl:gofile:${i}:${mvData.mvId}`
       }
     ]);
   }
@@ -3289,7 +3563,17 @@ async function handleMvDownload({ chatId, userId, isOwner, mvData, presetIdx, de
       });
       const json = await resp.json().catch(() => ({}));
       if (!resp.ok || json.status !== 'ok' || !json.data) {
-        throw new Error(json.error || `MV transfer failed (HTTP ${resp.status})`);
+        const info = classifyTransferError(json, resp.status);
+        if (info.category === 'REGION_UNAVAILABLE') {
+          const err = new Error(isEn
+            ? 'This music video is not available in our Turkey storefront account.'
+            : '我们当前土耳其区账号没有这支 MV');
+          err.category = 'REGION_UNAVAILABLE';
+          err.errorCode = 'REGION_UNAVAILABLE';
+          err.httpStatus = resp.status;
+          throw err;
+        }
+        throw makeTransferError(json, resp.status, isEn);
       }
       const resData = json.data;
       const elapsedSec = ((Date.now() - tStart) / 1000).toFixed(1);
@@ -3307,7 +3591,7 @@ async function handleMvDownload({ chatId, userId, isOwner, mvData, presetIdx, de
             : `✅ <b>MV 云端转存完成！</b>\n\n🎬 <b>${escapeHtml(mvData.artist)} - ${escapeHtml(mvData.title)}</b>\n📐 ${escapeHtml(resData.spec || specLabel)} · ${sizeMb} MB · 耗时 ${elapsedSec}s\n🔗 <a href="${escapeHtml(dlUrl)}">${escapeHtml(dlUrl)}</a>`,
           parse_mode: 'HTML',
           disable_web_page_preview: true
-        });
+        }).catch(() => {});
         notifyOwnerGofileDone({
           chatId,
           userName,
@@ -3350,7 +3634,7 @@ async function handleMvDownload({ chatId, userId, isOwner, mvData, presetIdx, de
             : `✅ <b>MV 已自动转存至 Gofile（超 2GB 兜底）</b>\n🎬 ${escapeHtml(mvData.artist)} - ${escapeHtml(mvData.title)} [${escapeHtml(resData.spec || specLabel)}]\n📦 ${sizeMb} MB\n🔗 <a href="${escapeHtml(up.downloadPage)}">${escapeHtml(up.downloadPage)}</a>`,
           parse_mode: 'HTML',
           disable_web_page_preview: true
-        });
+        }).catch(() => {});
         return;
       }
 
@@ -3364,7 +3648,7 @@ async function handleMvDownload({ chatId, userId, isOwner, mvData, presetIdx, de
       }).catch(() => {});
 
       const artistTag = sanitizeHashtag(mvData.artist);
-      const caption = `🎬 <b>${escapeHtml(mvData.title)}</b>\n👤 ${escapeHtml(mvData.artist)}\n📐 <code>${escapeHtml(resData.spec || specLabel)}</code> · <code>${sizeMb} MB</code>${artistTag ? `\n#${artistTag} #MV` : '\n#MV'}`;
+      const caption = safeCaption(`🎬 <b>${escapeHtml(mvData.title)}</b>\n👤 ${escapeHtml(mvData.artist)}\n📐 <code>${escapeHtml(resData.spec || specLabel)}</code> · <code>${sizeMb} MB</code>${artistTag ? `\n#${artistTag} #MV` : '\n#MV'}`);
       const videoFields = {
         caption,
         parse_mode: 'HTML',
@@ -3751,6 +4035,8 @@ async function fetchAlbumDetails(albumId, storefront = 'hk', lang = 'zh', tagLan
       coverUrl: (attr.artwork?.url || '').replace('{w}x{h}', '600x600'),
       tracks: tracks.map((t) => ({
         id: t.id,
+        type: t.type || 'songs',
+        isMv: t.type === 'music-videos',
         name: locByName.get(String(t.id)) || t.attributes?.name || 'Track',
         trackNumber: t.attributes?.trackNumber,
         artistName: t.attributes?.artistName || locArtistName || attr.artistName || '',
@@ -3819,6 +4105,8 @@ async function fetchAlbumDetails(albumId, storefront = 'hk', lang = 'zh', tagLan
       const zhName = !isEn ? (zhTrackTitleById.get(String(t.id)) || zhTrackTitleByIndex[idx] || toSimplifiedChinese(rawTrackName)) : rawTrackName;
       return {
         id: t.id,
+        type: t.type || 'songs',
+        isMv: t.type === 'music-videos',
         name: isEn ? rawTrackName : zhName,
         trackNumber: t.attributes?.trackNumber,
         artistName: normalizeArtistName(t.attributes?.artistName || artistName, isEn),
@@ -3913,6 +4201,8 @@ async function fetchPlaylistDetails(playlistId, storefront = 'hk', lang = 'zh', 
       coverUrl: (attr.artwork?.url || '').replace('{w}x{h}', '600x600'),
       tracks: allTracks.map((t, idx) => ({
         id: t.id,
+        type: t.type || 'songs',
+        isMv: t.type === 'music-videos',
         name: locByName.get(String(t.id)) || t.attributes?.name || 'Track',
         trackNumber: idx + 1,
         artistName: t.attributes?.artistName || 'Various Artists',
@@ -3933,6 +4223,8 @@ async function fetchPlaylistDetails(playlistId, storefront = 'hk', lang = 'zh', 
     coverUrl: (attr.artwork?.url || '').replace('{w}x{h}', '600x600'),
     tracks: allTracks.map((t, idx) => ({
       id: t.id,
+      type: t.type || 'songs',
+      isMv: t.type === 'music-videos',
       name: isEn ? (t.attributes?.name || 'Track') : toSimplifiedChinese(t.attributes?.name || 'Track'),
       trackNumber: idx + 1,
       artistName: normalizeArtistName(t.attributes?.artistName || 'Various Artists', isEn),
@@ -4487,6 +4779,8 @@ function rememberArtistName(artistId, name) {
 const selectionMap = new Map();
 // 进行中的批量下载防重入锁: key=`${chatId}:art:${artistId}` | `${chatId}:trk:${albumId}`
 const activeBatchDownloads = new Set();
+// 进行中的 MV 下载防重入锁: key=`${chatId}:${mvId}`
+const activeMvDownloads = new Set();
 
 /**
  * 每个用户的「艺人全专辑下载选项」（音质 / 歌词 / 翻译 / 注音）。
@@ -5335,7 +5629,7 @@ async function handleDownload(chatId, messageId, details, quality, needLrc, isZi
         ? `⚡ <b>Archived track matched, sending instantly...</b>\n🎵 ${escapeHtml(cached.title)} - ${escapeHtml(cached.artist)}`
         : `⚡ <b>命中已归档曲目，正在为您秒速直发...</b>\n🎵 ${escapeHtml(cached.title)} - ${escapeHtml(cached.artist)}`,
       parse_mode: 'HTML'
-    });
+    }).catch(() => {});
 
     const artistTag = sanitizeHashtag(cached.artist);
     const titleTag = sanitizeHashtag(cached.title);
@@ -5458,7 +5752,7 @@ ${artistTag} ${titleTag} ${albumTag}`);
         message_id: messageId,
         text: (isEn ? `🎉 <b>Delivered!</b> File sent directly to your chat.` : `🎉 <b>秒传推送完成！</b> 已将文件直接发送给您。`) + updateTip,
         parse_mode: 'HTML'
-      });
+      }).catch(() => {});
       return;
     }
   }
@@ -5472,7 +5766,7 @@ ${artistTag} ${titleTag} ${albumTag}`);
         ? `⚠️ <b>Daily track download quota reached (${singleQuota.current}/${singleQuota.max})</b>\n\nTo ensure fair use and bandwidth safety, non-admin users have a daily quota of ${singleQuota.max} tracks (single songs, albums and playlists all share this pool).\n\n⏰ Resets daily at midnight (UTC+8).\n💡 <b>Tip</b>: Archived songs from library do NOT count towards quota!`
         : `⚠️ <b>您今日的下载配额已达上限 (${singleQuota.current}/${singleQuota.max} 首)</b>\n\n为了保障小讨论组共享公平与 VPS 带宽安全，非特权用户每日共限 ${singleQuota.max} 首（单曲、专辑、歌单共用同一份额度）。已取消本次下载，未消耗任何额度。\n\n⏰ <b>配额刷新时间</b>：北京时间每日午夜 00:00 自动重置，明日即可恢复使用。\n💡 <b>免配额小贴士</b>：所有已归档曲目均支持秒传直发，<b>秒传不计入任何配额</b>，欢迎随时取用！`,
       parse_mode: 'HTML'
-    });
+    }).catch(() => {});
     return;
   }
 
@@ -5531,35 +5825,27 @@ ${artistTag} ${titleTag} ${albumTag}`);
           body: JSON.stringify(payload),
           signal: AbortSignal.timeout(420000)
         });
-        const data = await res.json();
-        if (data.status !== 'ok' || !data.data) {
-          throw new Error(data.error || (isEn ? 'Transfer service returned an error' : '解析中枢返回异常'));
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data.status !== 'ok' || !data.data) {
+          throw makeTransferError(data, res.status, isEn);
         }
         transferResult = data.data;
       } catch (err) {
         if (singleQuota.reservationId && hasPendingReservation(singleQuota.reservationId)) {
           settleQuotaReservation(singleQuota.reservationId, 0);
         }
+        const errInfo = classifyTransferError(err, err?.httpStatus);
+        const errText = errInfo.userMessage(isEn);
         await tgCall('editMessageText', {
           chat_id: chatId,
           message_id: messageId,
-          text: isEn ? `❌ <b>Download or processing failed:</b> ${escapeHtml(err.message)}` : `❌ <b>下载或处理失败:</b> ${escapeHtml(err.message)}`,
+          text: isEn ? `❌ <b>Download or processing failed:</b> ${escapeHtml(errText)}` : `❌ <b>下载或处理失败：</b> ${escapeHtml(errText)}`,
           parse_mode: 'HTML'
-        });
+        }).catch(() => {});
         return;
       }
 
       const { isZip: resIsZip, zipFilePath, zipFileName, audioFilePath, lrcFilePath, thumbFilePath, fileName, lyricsFileName, extraLyricsFiles, fileSize, artist, title, album, qualityName, duration, qualityFallback } = transferResult;
-
-      // 上传归档至指定的授权群组/频道并推送到私聊
-      await tgCall('editMessageText', {
-        chat_id: chatId,
-        message_id: messageId,
-        text: isEn
-          ? `🚀 <b>Audio processed, archiving via official Local Bot API and pushing to chat...</b>`
-          : `🚀 <b>音源处理完成，正在通过官方 Local Bot API 专线归档并推送到私聊...</b>`,
-        parse_mode: 'HTML'
-      });
 
       const artistTag = sanitizeHashtag(artist);
       const titleTag = sanitizeHashtag(title);
@@ -5569,6 +5855,15 @@ ${artistTag} ${titleTag} ${albumTag}`);
       let gofileFallbackUrl = '';
 
       try {
+        // 进度编辑放在 try 内部且吞错，绝不因用户删消息或 TG 抖动跳过 finally 退配额与 /tmp 清理
+        await tgCall('editMessageText', {
+          chat_id: chatId,
+          message_id: messageId,
+          text: isEn
+            ? `🚀 <b>Audio processed, archiving via official Local Bot API and pushing to chat...</b>`
+            : `🚀 <b>音源处理完成，正在通过官方 Local Bot API 专线归档并推送到私聊...</b>`,
+          parse_mode: 'HTML'
+        }).catch(() => {});
         const targetPath = (resIsZip && zipFilePath) ? zipFilePath : audioFilePath;
         const targetName = (resIsZip && zipFilePath) ? zipFileName : fileName;
         const targetStat = targetPath && fs.existsSync(targetPath) ? fs.statSync(targetPath) : null;
@@ -5759,7 +6054,7 @@ ${artistTag} ${titleTag} ${albumTag}`);
               ? `🎉 <b>Transfer complete!</b>\nDirectly delivered via official Local Bot API.${statsText}`
               : `🎉 <b>转存完成！</b>\n已通过官方 Local Bot API 专线为您直发。${statsText}`)) + updateTip,
           parse_mode: 'HTML'
-        });
+        }).catch(() => {});
 
       } catch (err) {
         console.error('[TG-Bot] 单曲转存处理异常:', err);
@@ -5819,7 +6114,7 @@ async function handleMultiTrackDownload(chatId, messageId, albumData, trackIds, 
         ? `⚠️ <b>Daily quota insufficient:</b> you selected <code>${tracks.length}</code> tracks but only have <code>${multiQuota.remaining}</code> of your daily <code>${multiQuota.max}</code>-track quota left. Nothing was downloaded.`
         : `⚠️ <b>今日配额不足，未开始下载</b>\n\n您勾选了 <code>${tracks.length}</code> 首，但今天只剩 <code>${multiQuota.remaining}</code> 首额度（每日上限 <code>${multiQuota.max}</code> 首）。已取消，未消耗任何额度。请减少勾选数量或明天再试。`,
       parse_mode: 'HTML'
-    });
+    }).catch(() => {});
     return;
   }
 
@@ -5827,11 +6122,13 @@ async function handleMultiTrackDownload(chatId, messageId, albumData, trackIds, 
     { chatId, messageId, type: 'album', name: `${albumData.name} 所选曲目` },
     async () => {
       const allMsgIds = [];
+      const newDownloadMsgIds = []; // 仅追踪本次新下载归档的主消息 ID，用于按实际私聊送达数精确结算配额
       const fileIdSends = []; // 老缓存仅有 audioFileId 无群消息时的兜底直发（仅音频，绝不发裸 file_id 文档）
       const skippedTracks = [];
       const downloadedFilePaths = []; // 本次新下载的文件，任务结束后统一清理
       let cachedHit = 0;
       let downloadedCount = 0;
+      let deliveredNewCount = 0;
 
       try {
         await tgCall('editMessageText', {
@@ -5841,10 +6138,18 @@ async function handleMultiTrackDownload(chatId, messageId, albumData, trackIds, 
             ? `⏳ <b>Starting batch track transfer (${tracks.length} selected)...</b>\n💿 ${escapeHtml(albumData.name)} [${quality}]`
             : `⏳ <b>开始批量转存所选单曲 (共 ${tracks.length} 首)...</b>\n💿 ${escapeHtml(albumData.name)} [${quality}]`,
           parse_mode: 'HTML'
-        });
+        }).catch(() => {});
 
         for (let i = 0; i < tracks.length; i++) {
           const track = tracks[i];
+          if (track.isMv || track.type === 'music-videos') {
+            skippedTracks.push({
+              track,
+              category: 'MEDIA_TYPE_MV',
+              error: isEn ? 'Music Video (use /mv to download)' : 'MV 视频，请发 /mv 单独下载'
+            });
+            continue;
+          }
           const cacheKey = buildTrackCacheKey(track.id, quality, isZip, isEn, lyricOpts);
           const cached = db.get(cacheKey);
 
@@ -5924,7 +6229,8 @@ async function handleMultiTrackDownload(chatId, messageId, albumData, trackIds, 
             details = await fetchSongDetails(track.id, 'hk', userLang, getUserTagLang(chatId));
           } catch (err) {
             console.warn(`[TG-Bot] 批量曲目 ${track.name} 元数据解析失败: ${err.message}`);
-            skippedTracks.push({ track, error: err.message });
+            const errInfo = classifyTransferError(err, err?.httpStatus);
+            skippedTracks.push({ track, category: errInfo.category, error: errInfo.userMessage(isEn) });
             continue;
           }
 
@@ -5966,22 +6272,22 @@ async function handleMultiTrackDownload(chatId, messageId, albumData, trackIds, 
               body: JSON.stringify(payload),
               signal: AbortSignal.timeout(420000)
             });
-            const data = await res.json();
-            if (data.status !== 'ok' || !data.data) {
-              throw new Error(data.error || (isEn ? 'Transfer service returned an error' : '解析中枢返回异常'));
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok || data.status !== 'ok' || !data.data) {
+              throw makeTransferError(data, res.status, isEn);
             }
             transferResult = data.data;
           } catch (err) {
-            console.warn(`[TG-Bot] 批量曲目 [${i + 1}/${tracks.length}] ${track.name} 下载失败: ${err.message}`);
-            skippedTracks.push({ track, error: err.message });
-            try {
-              await tgCall('editMessageText', {
-                chat_id: chatId,
-                message_id: messageId,
-                text: `⏳ <b>${isEn ? 'Batch transfer' : '批量转存'} [${i + 1}/${tracks.length}]</b>\n❌ ${escapeHtml(track.name)} (${escapeHtml(err.message)})`,
-                parse_mode: 'HTML'
-              });
-            } catch {}
+            const errInfo = classifyTransferError(err, err?.httpStatus);
+            const errMsg = errInfo.userMessage(isEn);
+            console.warn(`[TG-Bot] 批量曲目 [${i + 1}/${tracks.length}] ${track.name} 下载失败 (${errInfo.category}): ${errMsg}`);
+            skippedTracks.push({ track, category: errInfo.category, error: errMsg });
+            await tgCall('editMessageText', {
+              chat_id: chatId,
+              message_id: messageId,
+              text: `⏳ <b>${isEn ? 'Batch transfer' : '批量转存'} [${i + 1}/${tracks.length}]</b>\n❌ ${escapeHtml(track.name)} (${escapeHtml(errMsg)})`,
+              parse_mode: 'HTML'
+            }).catch(() => {});
             continue;
           }
 
@@ -5991,96 +6297,79 @@ async function handleMultiTrackDownload(chatId, messageId, albumData, trackIds, 
           const titleTag = sanitizeHashtag(title);
           const albumTag = sanitizeHashtag(album);
 
+          // 单首归档发送包进独立 try/catch，避免中途一首失败把其余曲目及退费吞掉
           let sendResult;
-          if (transferResult.isZip && zipFilePath) {
-            const zipCaption = safeCaption(
+          try {
+            if (transferResult.isZip && zipFilePath) {
+              const zipCaption = safeCaption(
 `📦 <b>${escapeHtml(title)} [ZIP]</b>
 👤 ${isEn ? 'Artist:' : '歌手：'}${escapeHtml(artist)}
 💿 ${isEn ? 'Album:' : '专辑：'}${escapeHtml(album)}
 🎧 ${isEn ? 'Format:' : '规格：'}${escapeHtml(qualityName || quality)}
 ${qualityFallback ? `⚠️ ${escapeHtml(qualityFallback)}\n` : ''}
 ${artistTag} ${titleTag} ${albumTag} #ZIP`);
-            sendResult = await unifiedSendMedia({
-              chatId,
-              filePath: zipFilePath,
-              fileName: zipFileName,
-              caption: zipCaption,
-              isZip: true,
-              isAudio: false,
-              privateCopy: false
-            });
-            db.set(cacheKey, {
-              adamId: track.id,
-              quality,
-              isZip: true,
-              groupMsgId: sendResult.groupMsgId,
-              zipFileId: sendResult.fileId || null,
-              artist, title, album, qualityName,
-              createdAt: Date.now()
-            });
-          } else {
-            const audioCaption = safeCaption(
+              sendResult = await unifiedSendMedia({
+                chatId,
+                filePath: zipFilePath,
+                fileName: zipFileName,
+                caption: zipCaption,
+                isZip: true,
+                isAudio: false,
+                privateCopy: false
+              });
+              db.set(cacheKey, {
+                adamId: track.id,
+                quality,
+                isZip: true,
+                groupMsgId: sendResult.groupMsgId,
+                zipFileId: sendResult.fileId || null,
+                artist, title, album, qualityName,
+                createdAt: Date.now()
+              });
+            } else {
+              const audioCaption = safeCaption(
 `🎵 <b>${escapeHtml(title)}</b>
 👤 ${isEn ? 'Artist:' : '歌手：'}${escapeHtml(artist)}
 💿 ${isEn ? 'Album:' : '专辑：'}${escapeHtml(album)}
 🎧 ${isEn ? 'Format:' : '规格：'}${escapeHtml(qualityName || quality)}
 
 ${artistTag} ${titleTag} ${albumTag}`);
-            sendResult = await unifiedSendMedia({
-              chatId,
-              filePath: audioFilePath,
-              fileName: fileName,
-              thumbPath: thumbFilePath || null,
-              caption: audioCaption,
-              isAudio: true,
-              isZip: false,
-              title,
-              performer: artist,
-              duration: duration || Math.round((details.durationInMillis || 0) / 1000),
-              privateCopy: false
-            });
-
-            let lrcGroupMsgId = null;
-            let lrcFileId = null;
-            let lrcTtmlGroupMsgId = null;
-            let lrcTtmlFileId = null;
-            const sendBatchLyric = async (fpath, fname, replyTo) => {
-              const lrcCaption = safeCaption(`📝 <b>${escapeHtml(title)}</b> - ${isEn ? 'Lyrics' : '歌词'}\n${artistTag} ${titleTag}`);
-              return unifiedSendMedia({
+              sendResult = await unifiedSendMedia({
                 chatId,
-                filePath: fpath,
-                fileName: fname,
-                caption: lrcCaption,
-                isAudio: false,
+                filePath: audioFilePath,
+                fileName: fileName,
+                thumbPath: thumbFilePath || null,
+                caption: audioCaption,
+                isAudio: true,
                 isZip: false,
-                replyToMessageId: replyTo,
+                title,
+                performer: artist,
+                duration: duration || Math.round((details.durationInMillis || 0) / 1000),
                 privateCopy: false
               });
-            };
-            if (saveLyricsFormats.length && lrcFilePath && fs.existsSync(lrcFilePath)) {
-              try {
-                const primaryExt = (lyricsFileName || '').endsWith('.ttml') ? 'ttml' : 'lrc';
-                const r = await sendBatchLyric(lrcFilePath, lyricsFileName || `${artist} - ${title}.${primaryExt}`, sendResult.groupMsgId);
-                if (primaryExt === 'ttml') {
-                  lrcTtmlGroupMsgId = r.groupMsgId;
-                  lrcTtmlFileId = r.fileId || null;
-                } else {
-                  lrcGroupMsgId = r.groupMsgId;
-                  lrcFileId = r.fileId || null;
-                }
-                if (r?.groupMsgId) allMsgIds.push(r.groupMsgId);
-              } catch (lrcErr) {
-                console.warn('[TG-Bot] 批量歌词发送失败 (非致命):', lrcErr.message);
-              }
-            }
-            if (saveLyricsFormats.length && extraLyricsFiles?.length && lrcFilePath) {
-              const dir = path.dirname(lrcFilePath);
-              for (const ext of extraLyricsFiles) {
+
+              let lrcGroupMsgId = null;
+              let lrcFileId = null;
+              let lrcTtmlGroupMsgId = null;
+              let lrcTtmlFileId = null;
+              const sendBatchLyric = async (fpath, fname, replyTo) => {
+                const lrcCaption = safeCaption(`📝 <b>${escapeHtml(title)}</b> - ${isEn ? 'Lyrics' : '歌词'}\n${artistTag} ${titleTag}`);
+                return unifiedSendMedia({
+                  chatId,
+                  filePath: fpath,
+                  fileName: fname,
+                  caption: lrcCaption,
+                  isAudio: false,
+                  isZip: false,
+                  replyToMessageId: replyTo,
+                  privateCopy: false
+                });
+              };
+              if (saveLyricsFormats.length && lrcFilePath && fs.existsSync(lrcFilePath)) {
                 try {
-                  const fpath = path.join(dir, ext.filename);
-                  if (!fs.existsSync(fpath)) continue;
-                  const r = await sendBatchLyric(fpath, ext.filename, sendResult.groupMsgId);
-                  if (ext.filename.endsWith('.ttml')) {
+                  const primaryExt = (lyricsFileName || '').endsWith('.ttml') ? 'ttml' : 'lrc';
+                  const r = await sendBatchLyric(lrcFilePath, lyricsFileName || `${artist} - ${title}.${primaryExt}`, sendResult.groupMsgId);
+                  if (primaryExt === 'ttml') {
                     lrcTtmlGroupMsgId = r.groupMsgId;
                     lrcTtmlFileId = r.fileId || null;
                   } else {
@@ -6088,50 +6377,84 @@ ${artistTag} ${titleTag} ${albumTag}`);
                     lrcFileId = r.fileId || null;
                   }
                   if (r?.groupMsgId) allMsgIds.push(r.groupMsgId);
-                } catch (extraErr) {
-                  console.warn('[TG-Bot] 批量附加歌词发送失败 (非致命):', extraErr.message);
+                } catch (lrcErr) {
+                  console.warn('[TG-Bot] 批量歌词发送失败 (非致命):', lrcErr.message);
                 }
               }
+              if (saveLyricsFormats.length && extraLyricsFiles?.length && lrcFilePath) {
+                const dir = path.dirname(lrcFilePath);
+                for (const ext of extraLyricsFiles) {
+                  try {
+                    const fpath = path.join(dir, ext.filename);
+                    if (!fs.existsSync(fpath)) continue;
+                    const r = await sendBatchLyric(fpath, ext.filename, sendResult.groupMsgId);
+                    if (ext.filename.endsWith('.ttml')) {
+                      lrcTtmlGroupMsgId = r.groupMsgId;
+                      lrcTtmlFileId = r.fileId || null;
+                    } else {
+                      lrcGroupMsgId = r.groupMsgId;
+                      lrcFileId = r.fileId || null;
+                    }
+                    if (r?.groupMsgId) allMsgIds.push(r.groupMsgId);
+                  } catch (extraErr) {
+                    console.warn('[TG-Bot] 批量附加歌词发送失败 (非致命):', extraErr.message);
+                  }
+                }
+              }
+
+              db.set(cacheKey, {
+                adamId: track.id,
+                quality,
+                isZip: false,
+                groupMsgId: sendResult.groupMsgId,
+                audioFileId: sendResult.fileId || null,
+                lrcFileId,
+                lrcGroupMsgId,
+                lyricsFiles: {
+                  lrc: (lrcFileId || lrcGroupMsgId) ? { fileId: lrcFileId, groupMsgId: lrcGroupMsgId } : undefined,
+                  ttml: (lrcTtmlFileId || lrcTtmlGroupMsgId) ? { fileId: lrcTtmlFileId, groupMsgId: lrcTtmlGroupMsgId } : undefined
+                },
+                lyricsFormats: [
+                  ...((lrcFileId || lrcGroupMsgId) ? ['lrc'] : []),
+                  ...((lrcTtmlFileId || lrcTtmlGroupMsgId) ? ['ttml'] : [])
+                ],
+                artist, title, album, qualityName,
+                createdAt: Date.now()
+              });
             }
-
-            db.set(cacheKey, {
-              adamId: track.id,
-              quality,
-              isZip: false,
-              groupMsgId: sendResult.groupMsgId,
-              audioFileId: sendResult.fileId || null,
-              lrcFileId,
-              lrcGroupMsgId,
-              lyricsFiles: {
-                lrc: (lrcFileId || lrcGroupMsgId) ? { fileId: lrcFileId, groupMsgId: lrcGroupMsgId } : undefined,
-                ttml: (lrcTtmlFileId || lrcTtmlGroupMsgId) ? { fileId: lrcTtmlFileId, groupMsgId: lrcTtmlGroupMsgId } : undefined
-              },
-              lyricsFormats: [
-                ...((lrcFileId || lrcGroupMsgId) ? ['lrc'] : []),
-                ...((lrcTtmlFileId || lrcTtmlGroupMsgId) ? ['ttml'] : [])
-              ],
-              artist, title, album, qualityName,
-              createdAt: Date.now()
-            });
-          }
-
-          // 额度在任务结束时按实际新下载首数统一结算（见 finally），此处仅计数
-          downloadedCount++;
-
-          if (sendResult?.groupMsgId) allMsgIds.push(sendResult.groupMsgId);
-          try {
+          } catch (sendErr) {
+            console.warn(`[TG-Bot] 批量曲目 [${i + 1}/${tracks.length}] ${track.name} 归档上传失败: ${sendErr.message}`);
+            skippedTracks.push({ track, category: 'OTHER', error: sendErr.message || (isEn ? 'Upload failed' : '归档上传失败') });
             await tgCall('editMessageText', {
               chat_id: chatId,
               message_id: messageId,
-              text: `⏳ <b>${isEn ? 'Batch transfer' : '批量转存'} [${i + 1}/${tracks.length}]</b>\n🎵 ${escapeHtml(title)} (${isEn ? 'archived' : '已归档'})`,
+              text: `⏳ <b>${isEn ? 'Batch transfer' : '批量转存'} [${i + 1}/${tracks.length}]</b>\n❌ ${escapeHtml(track.name)} (${escapeHtml(sendErr.message)})`,
               parse_mode: 'HTML'
-            });
-          } catch {}
+            }).catch(() => {});
+            continue;
+          }
+
+          downloadedCount++;
+          if (sendResult?.groupMsgId) {
+            allMsgIds.push(sendResult.groupMsgId);
+            newDownloadMsgIds.push(sendResult.groupMsgId);
+          }
+          await tgCall('editMessageText', {
+            chat_id: chatId,
+            message_id: messageId,
+            text: `⏳ <b>${isEn ? 'Batch transfer' : '批量转存'} [${i + 1}/${tracks.length}]</b>\n🎵 ${escapeHtml(title)} (${isEn ? 'archived' : '已归档'})`,
+            parse_mode: 'HTML'
+          }).catch(() => {});
         }
 
-        // 3. 全部处理完毕后，统一推送到用户私聊
+        // 3. 全部处理完毕后，统一推送到用户私聊，按实际成功送达用户私聊的新下载首数结算配额
         if (allMsgIds.length > 0) {
-          await pushAlbumMsgsToPrivate(chatId, allMsgIds);
+          const pushRes = await pushAlbumMsgsToPrivateDetailed(chatId, allMsgIds);
+          if (String(chatId) === String(AUTHORIZED_GROUP_ID)) {
+            deliveredNewCount = downloadedCount;
+          } else {
+            deliveredNewCount = newDownloadMsgIds.filter((mid) => pushRes.copiedMsgIds.has(mid)).length;
+          }
         }
         for (const s of fileIdSends) {
           try {
@@ -6150,33 +6473,27 @@ ${artistTag} ${titleTag} ${albumTag}`);
           }
         }
 
-        const skipNote = skippedTracks.length ? (
-          isEn
-            ? `\n\n⚠️ <b>Note:</b> ${skippedTracks.length} ${skippedTracks.length > 1 ? 'tracks were' : 'track was'} skipped:\n${skippedTracks.map(s => `• ${escapeHtml(s.track?.name || s.track || 'Unknown')} — ${escapeHtml((s.error || 'unavailable').split('\n')[0])}`).join('\n')}`
-            : `\n\n⚠️ <b>注明：</b>有 ${skippedTracks.length} 首歌曲未能收录：\n${skippedTracks.map(s => `• ${escapeHtml(s.track?.name || s.track || '未知曲目')} — ${escapeHtml((s.error || '不可用').split('\n')[0])}`).join('\n')}`
-        ) : '';
+        const skipNote = formatSkippedTracksSummary(skippedTracks, isEn);
         await tgCall('editMessageText', {
           chat_id: chatId,
           message_id: messageId,
           text: isEn
-            ? `🎉 <b>Batch track transfer complete!</b>\nDownloaded <code>${downloadedCount}</code>, instant-delivered <code>${cachedHit}</code>, all pushed to your chat.${skipNote}`
-            : `🎉 <b>批量单曲转存完成！</b>\n新下载 <code>${downloadedCount}</code> 首、秒传跳过 <code>${cachedHit}</code> 首，已全部推送到您的私聊。${skipNote}`,
+            ? `🎉 <b>Batch track transfer complete!</b>\nDelivered <code>${deliveredNewCount}</code> newly downloaded, <code>${cachedHit}</code> instant-delivered.${skipNote}`
+            : `🎉 <b>批量单曲转存完成！</b>\n新下载送达 <code>${deliveredNewCount}</code> 首、秒传跳过 <code>${cachedHit}</code> 首。${skipNote}`,
           parse_mode: 'HTML'
-        });
+        }).catch(() => {});
       } catch (err) {
         console.error('[TG-Bot] 多选单曲批量下载异常:', err);
-        try {
-          await tgCall('editMessageText', {
-            chat_id: chatId,
-            message_id: messageId,
-            text: isEn ? `❌ <b>Batch transfer error:</b> ${escapeHtml(err.message)}` : `❌ <b>批量转存遇到错误:</b> ${escapeHtml(err.message)}`,
-            parse_mode: 'HTML'
-          });
-        } catch {}
+        await tgCall('editMessageText', {
+          chat_id: chatId,
+          message_id: messageId,
+          text: isEn ? `❌ <b>Batch transfer error:</b> ${escapeHtml(err.message)}` : `❌ <b>批量转存遇到错误:</b> ${escapeHtml(err.message)}`,
+          parse_mode: 'HTML'
+        }).catch(() => {});
       } finally {
-        // 整单对账：按实际新下载首数结算，多退少补（失败则全额退回预留）
+        // 整单对账：按实际送达用户私聊的新下载首数结算，多退少补（推送失败则全额退回）
         if (multiQuota.reservationId && hasPendingReservation(multiQuota.reservationId)) {
-          settleQuotaReservation(multiQuota.reservationId, downloadedCount);
+          settleQuotaReservation(multiQuota.reservationId, deliveredNewCount);
         }
         // 统一清理本次批量新下载的临时文件 (zip / audio 目录 / lrc / 封面)
         for (const f of downloadedFilePaths) {
@@ -6311,7 +6628,7 @@ async function handleArtistAlbumsDownload(chatId, messageId, artistId, quality =
             ? `📀 <b>Artist Batch Transfer: ${escapeHtml(artistData.name)}</b>\n📦 Total ${totalAlbums} albums: <code>${toDownload.length}</code> to download, <code>${cachedMeta.length}</code> cached & will be skipped (instant delivery).`
             : `📀 <b>艺人全专辑批量转存：${escapeHtml(artistData.name)}</b>\n📦 共勾选 ${totalAlbums} 张专辑：<code>${toDownload.length}</code> 张需下载，<code>${cachedMeta.length}</code> 张群聊已缓存将秒传跳过。`,
           parse_mode: 'HTML'
-        });
+        }).catch(() => {});
 
         const BATCH_ALBUM_CONCURRENCY = deliveryMode === 'gofile' ? 1 : 2;
         await pMap(toDownload, BATCH_ALBUM_CONCURRENCY, async (al, i) => {
@@ -6388,6 +6705,7 @@ async function handleArtistAlbumsDownload(chatId, messageId, artistId, quality =
         }
 
         // 阶段 3：全部就绪后，统一推送到用户私聊
+        let tgDelivered = true;
         if (allMsgIds.length > 0) {
           await tgCall('editMessageText', {
             chat_id: chatId,
@@ -6396,8 +6714,13 @@ async function handleArtistAlbumsDownload(chatId, messageId, artistId, quality =
               ? `🚀 <b>All albums archived, pushing <code>${allMsgIds.length}</code> cached messages to your chat...</b>`
               : `🚀 <b>全部专辑已归档就绪，正在将 <code>${allMsgIds.length}</code> 条群消息统一推送到您的私聊...</b>`,
             parse_mode: 'HTML'
-          });
-          await pushAlbumMsgsToPrivate(chatId, allMsgIds);
+          }).catch(() => {});
+          try {
+            await pushAlbumMsgsToPrivate(chatId, allMsgIds);
+          } catch (pushErr) {
+            tgDelivered = false;
+            throw pushErr;
+          }
         }
 
         const failedNote = failedAlbums.length
@@ -6439,21 +6762,24 @@ async function handleArtistAlbumsDownload(chatId, messageId, artistId, quality =
             ? `🎉 <b>Artist batch transfer complete!</b>\n📀 ${escapeHtml(artistData.name)}: downloaded <code>${downloadedCount}</code>, instant-delivered <code>${cachedMeta.length}</code>, total <code>${totalAlbums}</code> albums.${gofileLinks.length ? `\n☁️ <code>${gofileLinks.length}</code> Gofile link(s) sent above.` : ''}${failedNote}`
             : `🎉 <b>艺人全专辑批量转存完成！</b>\n📀 ${escapeHtml(artistData.name)}：新下载 <code>${downloadedCount}</code> 张、缓存秒传跳过 <code>${cachedMeta.length}</code> 张，共 ${totalAlbums} 张。${gofileLinks.length ? `\n☁️ 已在上方发送 <code>${gofileLinks.length}</code> 条 Gofile 链接。` : ''}${failedNote}`,
           parse_mode: 'HTML'
-        });
+        }).catch(() => {});
+        // 推送全部成功后按实际交付曲目数结算配额
+        if (batchReserve.reservationId && hasPendingReservation(batchReserve.reservationId)) {
+          settleQuotaReservation(batchReserve.reservationId, tgDelivered ? downloadedTracks : gofileLinks.reduce((s, g) => s + (Number(g.tracks) || 0), 0));
+        }
       } catch (err) {
         console.error('[TG-Bot] 艺人全专辑批量转存异常:', err);
-        try {
-          await tgCall('editMessageText', {
-            chat_id: chatId,
-            message_id: messageId,
-            text: isEn ? `❌ <b>Batch transfer error:</b> ${escapeHtml(err.message)}` : `❌ <b>批量转存遇到错误:</b> ${escapeHtml(err.message)}`,
-            parse_mode: 'HTML'
-          });
-        } catch {}
+        await tgCall('editMessageText', {
+          chat_id: chatId,
+          message_id: messageId,
+          text: isEn ? `❌ <b>Batch transfer error:</b> ${escapeHtml(err.message)}` : `❌ <b>批量转存遇到错误:</b> ${escapeHtml(err.message)}`,
+          parse_mode: 'HTML'
+        }).catch(() => {});
       } finally {
-        // 整单对账：按全部专辑实际下载曲目总数结算（未结算过）
+        // 若推送前中断，仅按已送达的 Gofile 曲目数结算（未送达的 TG 曲目自动全额退还）
         if (batchReserve.reservationId && hasPendingReservation(batchReserve.reservationId)) {
-          settleQuotaReservation(batchReserve.reservationId, downloadedTracks);
+          const deliveredGofileTracks = gofileLinks.reduce((s, g) => s + (Number(g.tracks) || 0), 0);
+          settleQuotaReservation(batchReserve.reservationId, deliveredGofileTracks);
         }
         selection.clear();
       }
@@ -6463,11 +6789,15 @@ async function handleArtistAlbumsDownload(chatId, messageId, artistId, quality =
 
 // ==================== 全专辑下载与合并消息发送 ====================
 
-// 将一批已归档群消息统一复制到用户私聊 (分批 ≤90 条/次，失败逐条降级重试)
-async function pushAlbumMsgsToPrivate(chatId, msgIds) {
-  if (!msgIds.length || String(chatId) === String(AUTHORIZED_GROUP_ID)) return 0;
+// 将一批已归档群消息统一复制到用户私聊 (分批 ≤90 条/次，失败逐条降级重试)，返回实际送达消息 ID 集合
+async function pushAlbumMsgsToPrivateDetailed(chatId, msgIds) {
+  const copiedMsgIds = new Set();
+  if (!msgIds.length) return { copiedCount: 0, copiedMsgIds };
+  if (String(chatId) === String(AUTHORIZED_GROUP_ID)) {
+    for (const mid of msgIds) copiedMsgIds.add(mid);
+    return { copiedCount: msgIds.length, copiedMsgIds };
+  }
   await new Promise((r) => setTimeout(r, msgIds.length <= 2 ? 800 : 1500));
-  let copiedCount = 0;
   for (let i = 0; i < msgIds.length; i += 90) {
     const chunk = msgIds.slice(i, i + 90);
     try {
@@ -6476,7 +6806,7 @@ async function pushAlbumMsgsToPrivate(chatId, msgIds) {
         from_chat_id: AUTHORIZED_GROUP_ID,
         message_ids: chunk
       });
-      copiedCount += chunk.length;
+      for (const mid of chunk) copiedMsgIds.add(mid);
     } catch (copyAllErr) {
       console.warn(`[TG-Bot] copyMessages 批量复制失败，降级为逐首复制: ${copyAllErr.message}`);
       for (const mid of chunk) {
@@ -6486,7 +6816,7 @@ async function pushAlbumMsgsToPrivate(chatId, msgIds) {
             from_chat_id: AUTHORIZED_GROUP_ID,
             message_id: mid
           });
-          copiedCount++;
+          copiedMsgIds.add(mid);
           await new Promise((r) => setTimeout(r, 600));
         } catch (singleErr) {
           console.warn(`[TG-Bot] 单条复制失败: ${singleErr.message}`);
@@ -6494,9 +6824,14 @@ async function pushAlbumMsgsToPrivate(chatId, msgIds) {
       }
     }
   }
-  if (copiedCount === 0) {
+  if (copiedMsgIds.size === 0) {
     throw new Error('归档群消息均已失效或无法复制');
   }
+  return { copiedCount: copiedMsgIds.size, copiedMsgIds };
+}
+
+async function pushAlbumMsgsToPrivate(chatId, msgIds) {
+  const { copiedCount } = await pushAlbumMsgsToPrivateDetailed(chatId, msgIds);
   return copiedCount;
 }
 
@@ -6861,7 +7196,7 @@ async function handleAlbumDownload(chatId, messageId, albumData, quality, needLr
         ? `⚠️ <b>Daily quota insufficient</b>\n\nThis ${typeLabel.toLowerCase()} has <code>${albumTrackCount}</code> tracks, but you only have <code>${quotaReserve.remaining}</code> of your daily <code>${quotaReserve.max}</code>-track quota left (used <code>${quotaReserve.current}</code>).\n\n⏰ Resets daily at midnight (UTC+8).\n💡 Archived ${typeLabel.toLowerCase()}s still deliver instantly and do NOT count towards quota.`
         : `⚠️ <b>今日配额不足，未开始下载</b>\n\n该${typeLabel}共 <code>${albumTrackCount}</code> 首，而您今天剩余的额度只有 <code>${quotaReserve.remaining}</code> 首（每日上限 <code>${quotaReserve.max}</code> 首，已用 <code>${quotaReserve.current}</code> 首）。\n\n⏰ <b>配额刷新时间</b>：北京时间每日午夜 00:00 自动重置，明日即可恢复使用。\n💡 <b>免配额小贴士</b>：所有已归档${typeLabel}仍支持秒传直发，<b>秒传不计入任何配额</b>。`,
       parse_mode: 'HTML'
-    });
+    }).catch(() => {});
     return;
   }
 
@@ -6870,41 +7205,53 @@ async function handleAlbumDownload(chatId, messageId, albumData, quality, needLr
   if (botTaskQueue.queue.length > 0) {
     await notifyQueueIfBusy(chatId, messageId, isEn, typeLabel).catch(() => {});
   }
+  const skipQuotaFlag = (!isAdmin && approved);
   return botTaskQueue.enqueue(
     { chatId, messageId, type: 'album', name: albumData.name },
     async () => {
       try {
+        // 统一由外层在确认推送给用户后再最终结算配额（deferQuotaSettle: true），推送失败自动落入 finally 全额退还
         const res = await transferAlbumCore({
           chatId, messageId, albumData, quality, needLrc, deliveryMode,
           progressPrefix: '', needTranslate, embedLyricsMode, saveLyricsFormats,
           needRuby, rubyMode,
           reservationId: quotaReserve.reservationId,
-          skipQuota: (!isAdmin && approved)
+          deferQuotaSettle: true,
+          skipQuota: skipQuotaFlag
         });
         if (!res || !res.ok) {
           // transferAlbumCore 内部已把失败原因写进这条消息，这里直接收尾即可，避免任务一直挂着
           return;
         }
 
-        // Gofile 模式：链接已由 transferAlbumCore 发到用户私聊，这里只需同步给站长
+        const skipNote = formatSkippedTracksSummary(res.skippedTracks, isEn);
+
+        // Gofile 模式：链接已由 transferAlbumCore 发到用户私聊，确认送达后再结算配额并同步站长
         if (res.isGofile && res.gofileUrl) {
+          if (res.gofileDelivered !== false && !skipQuotaFlag && quotaReserve.reservationId && hasPendingReservation(quotaReserve.reservationId)) {
+            settleQuotaReservation(quotaReserve.reservationId, res.downloadedCount);
+          }
           await notifyOwnerGofileDone({
             chatId, albumName: albumData.name,
             artistName: albumData.artistName, url: res.gofileUrl,
             tracks: res.downloadedCount, sizeMb: res.totalSizeMb, elapsedSec: res.totalDurationSec,
-          });
+          }).catch(() => {});
           await tgCall('editMessageText', {
             chat_id: chatId,
             message_id: messageId,
             text: isEn
-              ? `🎉 <b>Done!</b> ${res.downloadedCount} tracks uploaded to Gofile in ${res.totalDurationSec}s. Link sent above.`
-              : `🎉 <b>完成！</b> ${res.downloadedCount} 首已上传至 Gofile，耗时 ${res.totalDurationSec} 秒。链接见上方消息。`,
+              ? `🎉 <b>Done!</b> ${res.downloadedCount} tracks uploaded to Gofile in ${res.totalDurationSec}s. Link sent above.${skipNote}`
+              : `🎉 <b>完成！</b> ${res.downloadedCount} 首已上传至 Gofile，耗时 ${res.totalDurationSec} 秒。链接见上方消息。${skipNote}`,
             parse_mode: 'HTML'
           }).catch(() => {});
           return;
         }
 
         await pushAlbumMsgsToPrivate(chatId, res.allGroupMsgIds);
+        // 确认成功推送到用户私聊后再最终结算配额；若推送失败抛错，finally 自动退还配额
+        if (!skipQuotaFlag && quotaReserve.reservationId && hasPendingReservation(quotaReserve.reservationId)) {
+          settleQuotaReservation(quotaReserve.reservationId, res.downloadedCount);
+        }
         const useTotalSizeMb = res.zipSizeMb || res.sendResult?.sizeMb || 0;
         const useUploadSec = res.uploadDurationSec || res.sendResult?.durationSec || 0;
         const useSpeedMbS = useTotalSizeMb && useUploadSec ? Number((useTotalSizeMb / useUploadSec).toFixed(2)) : (res.sendResult?.speedMbS || 0);
@@ -6912,12 +7259,6 @@ async function handleAlbumDownload(chatId, messageId, albumData, quality, needLr
           isEn
             ? `\n\n📊 <b>Performance Stats:</b>\n• Total Size: <code>${useTotalSizeMb} MB</code> (${res.downloadedCount} tracks, ${res.zipPartCount || 1} zip ${res.zipPartCount > 1 ? 'parts' : 'part'})\n• Official Upload Time: <code>${useUploadSec}s</code> (Speed: <code>${useSpeedMbS} MB/s</code>)\n• Total Elapsed: <code>${res.totalDurationSec}s</code>\n• Dedicated Tunnel: <code>Official Local Bot API (Zero-Copy)</code>`
             : `\n\n📊 <b>全辑性能统计：</b>\n• 全辑体积：<code>${useTotalSizeMb} MB</code> (共 ${res.downloadedCount} 首${res.zipPartCount > 1 ? `，${res.zipPartCount} 卷分卷` : ''})\n• 官方上传耗时：<code>${useUploadSec} 秒</code> (速度: <code>${useSpeedMbS} MB/s</code>)\n• 全辑总耗时：<code>${res.totalDurationSec} 秒</code>\n• 传输通道：<code>官方 Local Bot API 专线 (零拷贝极速通道)</code>`
-        ) : '';
-
-        const skipNote = res.skippedTracks?.length ? (
-          isEn
-            ? `\n\n⚠️ <b>Note:</b> ${res.skippedTracks.length} ${res.skippedTracks.length > 1 ? 'tracks were' : 'track was'} skipped:\n${res.skippedTracks.map(s => `• ${escapeHtml(s.track?.name || s.track || 'Unknown')} — ${escapeHtml((s.error || 'unavailable').split('\n')[0])}`).join('\n')}`
-            : `\n\n⚠️ <b>注明：</b>有 ${res.skippedTracks.length} 首歌曲未能收录：\n${res.skippedTracks.map(s => `• ${escapeHtml(s.track?.name || s.track || '未知曲目')}— ${escapeHtml((s.error || '不可用').split('\n')[0])}`).join('\n')}`
         ) : '';
 
         const updateTip = consumeOneTimeUpdateNotice(chatId, userLang);
@@ -6932,22 +7273,20 @@ async function handleAlbumDownload(chatId, messageId, albumData, quality, needLr
               ? `🎉 <b>Full ${typeLabel.toLowerCase()} transfer complete!</b>\nAll tracks archived and pushed to your private chat as clean playlist bubbles (Total elapsed: <code>${res.totalDurationSec}s</code>).${skipNote}`
               : `🎉 <b>全辑转存完成！</b>\n整张${typeLabel}已作为统一播放列表合辑同步存入频道并推送到您的私聊 (总耗时: <code>${res.totalDurationSec}s</code>)。${skipNote}`)) + updateTip,
           parse_mode: 'HTML'
-        });
+        }).catch(() => {});
       } catch (err) {
         console.error('[TG-Bot] 全辑下载处理异常:', err);
-        try {
-          const contactHint = isEn
-            ? `\n\n⚠️ If the issue persists, please contact the admin: <a href="https://t.me/whyResetmytelegramaccount">🧑‍💻 @whyResetmytelegramaccount</a>`
-            : `\n\n⚠️ 若问题持续，请点击联系站长：<a href="https://t.me/whyResetmytelegramaccount">🧑‍💻 @whyResetmytelegramaccount</a>`;
-          await tgCall('editMessageText', {
-            chat_id: chatId,
-            message_id: messageId,
-            text: isEn
-              ? `❌ <b>${typeLabel} processing error:</b> ${escapeHtml(err.message)}${contactHint}`
-              : `❌ <b>全辑处理遇到错误:</b> ${escapeHtml(err.message)}${contactHint}`,
-            parse_mode: 'HTML'
-          });
-        } catch {}
+        const contactHint = isEn
+          ? `\n\n⚠️ If the issue persists, please contact the admin: <a href="https://t.me/whyResetmytelegramaccount">🧑‍💻 @whyResetmytelegramaccount</a>`
+          : `\n\n⚠️ 若问题持续，请点击联系站长：<a href="https://t.me/whyResetmytelegramaccount">🧑‍💻 @whyResetmytelegramaccount</a>`;
+        await tgCall('editMessageText', {
+          chat_id: chatId,
+          message_id: messageId,
+          text: isEn
+            ? `❌ <b>${typeLabel} processing error:</b> ${escapeHtml(err.message)}${contactHint}`
+            : `❌ <b>全辑处理遇到错误:</b> ${escapeHtml(err.message)}${contactHint}`,
+          parse_mode: 'HTML'
+        }).catch(() => {});
 
         // 最后一道保险：即使流程抛错，只要 transferAlbumCore 已经把「部分成功的 Gofile 链接」
         // 挂到错误对象上，也要把它送给用户，避免"明明下好了却什么都没收到"。
@@ -7000,7 +7339,8 @@ async function transferAlbumCore({ chatId, messageId, albumData, quality, needLr
     needRuby,
     rubyMode,
   });
-  const totalTracks = albumData.tracks.length;
+  const rawTracks = Array.isArray(albumData.tracks) ? albumData.tracks : [];
+  const totalTracks = rawTracks.length;
   const settleCoreQuota = (consumed) => {
     if (deferQuotaSettle || skipQuota) return;
     if (reservationId && hasPendingReservation(reservationId)) {
@@ -7009,20 +7349,26 @@ async function transferAlbumCore({ chatId, messageId, albumData, quality, needLr
       quotaManager.incrementQuota(chatId, consumed);
     }
   };
-      await tgCall('editMessageText', {
-        chat_id: chatId,
-        message_id: messageId,
-        text: isEn
-          ? `${progressPrefix}⏳ <b>Starting ${typeLabel.toLowerCase()} transfer (Total ${totalTracks} tracks)...</b>\n💿 ${escapeHtml(albumData.name)} [${quality}]`
-          : `${progressPrefix}⏳ <b>开始转存整张专辑 (共 ${totalTracks} 首)...</b>\n💿 ${escapeHtml(albumData.name)} [${quality}]`,
-        parse_mode: 'HTML'
-      });
 
       const albumStartTime = performance.now();
       const safeAlbumId = String(albumId || 'album').replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 60) || 'album';
       const batchId = `album_${safeAlbumId}_${Date.now()}`;
       const allDownloadedFiles = [];
       const skippedTracks = [];
+      // 预先将专辑/歌单内附赠的 music-videos 条目归类为附赠 MV 提示，不送进音频接口报错
+      const audioTracks = [];
+      for (const t of rawTracks) {
+        if (t?.isMv || t?.type === 'music-videos') {
+          skippedTracks.push({
+            track: t,
+            category: 'MEDIA_TYPE_MV',
+            error: isEn ? 'Music Video (use /mv to download)' : 'MV 视频，请发 /mv 单独下载'
+          });
+        } else {
+          audioTracks.push(t);
+        }
+      }
+      const totalAudioTracks = audioTracks.length;
       // 合辑流水线预取中的下一组下载 Promise：失败退出时必须在 finally 里 await 收尾，
       // 否则它会在后台继续往 /tmp 落盘，而清理逻辑早已跑完，临时目录永久残留。
       let pendingChunkDownload = null;
@@ -7031,11 +7377,24 @@ async function transferAlbumCore({ chatId, messageId, albumData, quality, needLr
       const albumTag = sanitizeHashtag(albumData.name);
 
       try {
+        await tgCall('editMessageText', {
+          chat_id: chatId,
+          message_id: messageId,
+          text: isEn
+            ? `${progressPrefix}⏳ <b>Starting ${typeLabel.toLowerCase()} transfer (Total ${totalAudioTracks} audio tracks)...</b>\n💿 ${escapeHtml(albumData.name)} [${quality}]`
+            : `${progressPrefix}⏳ <b>开始转存整张${typeLabel} (共 ${totalAudioTracks} 首音频)...</b>\n💿 ${escapeHtml(albumData.name)} [${quality}]`,
+          parse_mode: 'HTML'
+        }).catch(() => {});
+
+        if (totalAudioTracks === 0) {
+          throw new Error(buildAllFailedAlbumMessage(skippedTracks, typeLabel, isEn));
+        }
+
         if (deliveryMode === 'gofile') {
           // 3.G Gofile 云盘模式：直接由 cloud-service 打包并上传到 Gofile，TG 只回一个链接。
           let completedCount = 0;
           const batchGofileId = batchId;
-          await pMap(albumData.tracks, TG_TRACK_CONCURRENCY, async (track, i) => {
+          await pMap(audioTracks, TG_TRACK_CONCURRENCY, async (track, i) => {
             const trackOrder = i + 1;
             try {
             const relDate = albumData.releaseDate || track.releaseDate || '';
@@ -7049,7 +7408,7 @@ async function transferAlbumCore({ chatId, messageId, albumData, quality, needLr
                 albumArtist: albumData.artistName,
                 trackNumber: track.trackNumber || trackOrder,
                 discNumber: track.discNumber || albumData.discNumber || 1,
-                totalTracks: totalTracks,
+                totalTracks: totalAudioTracks,
                 releaseDate: relDate,
                 date: relDate,
                 genre: albumData.genre || track.genre || '',
@@ -7080,36 +7439,39 @@ async function transferAlbumCore({ chatId, messageId, albumData, quality, needLr
                   body: JSON.stringify(payload),
                   signal: AbortSignal.timeout(420000)
                 });
-                const data = await res.json();
-                if (data.status !== 'ok' || !data.data) {
-                  throw new Error(data.error || (isEn ? 'Transfer service error' : '解析异常'));
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || data.status !== 'ok' || !data.data) {
+                  throw makeTransferError(data, res.status, isEn);
                 }
                 allDownloadedFiles.push({ ...data.data, track, orderIndex: trackOrder });
                 completedCount++;
-                try {
-                  await tgCall('editMessageText', {
-                    chat_id: chatId,
-                    message_id: messageId,
-                    text: isEn
-                      ? `${progressPrefix}⏳ <b>Uploading to Gofile [${completedCount}/${totalTracks}]</b>\n🎵 ${escapeHtml(track.name)}${skippedTracks.length ? `\n(${skippedTracks.length} unavailable skipped)` : ''}`
-                      : `${progressPrefix}⏳ <b>正在上传至 Gofile [${completedCount}/${totalTracks}]</b>\n🎵 ${escapeHtml(track.name)}${skippedTracks.length ? `\n(已跳过 ${skippedTracks.length} 首不可用歌曲)` : ''}`,
-                    parse_mode: 'HTML'
-                  });
-                } catch {}
+                await tgCall('editMessageText', {
+                  chat_id: chatId,
+                  message_id: messageId,
+                  text: isEn
+                    ? `${progressPrefix}⏳ <b>Uploading to Gofile [${completedCount}/${totalAudioTracks}]</b>\n🎵 ${escapeHtml(track.name)}${skippedTracks.length ? `\n(${skippedTracks.length} skipped)` : ''}`
+                    : `${progressPrefix}⏳ <b>正在上传至 Gofile [${completedCount}/${totalAudioTracks}]</b>\n🎵 ${escapeHtml(track.name)}${skippedTracks.length ? `\n(已跳过 ${skippedTracks.length} 条)` : ''}`,
+                  parse_mode: 'HTML'
+                }).catch(() => {});
                 break;
               } catch (trackErr) {
-                if (retry === 0) {
-                  console.warn(`[TG-Bot] Gofile 曲目 [${trackOrder}/${totalTracks}] ${track.name} 异常，1.5秒后重试: ${trackErr.message}`);
-                  await new Promise(r => setTimeout(r, 1500));
-                } else {
-                  console.warn(`[TG-Bot] Gofile 曲目 [${trackOrder}/${totalTracks}] 跳过:`, track.name, trackErr.message);
-                  skippedTracks.push({ track, error: trackErr.message });
+                const errInfo = classifyTransferError(trackErr, trackErr?.httpStatus);
+                const errMsg = errInfo.userMessage(isEn);
+                // 土区无资源、MV、会话异常、纯 M4P 等不可重试错误立即跳过，禁止等待 1.5s 无效重试
+                if (!errInfo.retryable || retry > 0) {
+                  console.warn(`[TG-Bot] Gofile 曲目 [${trackOrder}/${totalAudioTracks}] 跳过 (${errInfo.category}):`, track.name, errMsg);
+                  skippedTracks.push({ track, category: errInfo.category, error: errMsg });
+                  break;
                 }
+                console.warn(`[TG-Bot] Gofile 曲目 [${trackOrder}/${totalAudioTracks}] ${track.name} 异常 (${errInfo.category})，1.5秒后重试: ${errMsg}`);
+                await new Promise(r => setTimeout(r, 1500));
               }
             }
             } catch (outerErr) {
-              console.warn(`[TG-Bot] Gofile 曲目 [${trackOrder}/${totalTracks}] ${track?.name} 彻底失败:`, outerErr.message);
-              skippedTracks.push({ track, error: outerErr.message });
+              const errInfo = classifyTransferError(outerErr, outerErr?.httpStatus);
+              const errMsg = errInfo.userMessage(isEn);
+              console.warn(`[TG-Bot] Gofile 曲目 [${trackOrder}/${totalAudioTracks}] ${track?.name} 彻底失败:`, errMsg);
+              skippedTracks.push({ track, category: errInfo.category, error: errMsg });
             }
           });
 
@@ -7160,11 +7522,11 @@ async function transferAlbumCore({ chatId, messageId, albumData, quality, needLr
                 }),
                 signal: AbortSignal.timeout(900000),
               });
-              const packJson = await packRes.json();
-              if (packJson.status === 'ok' && packJson.data) {
+              const packJson = await packRes.json().catch(() => ({}));
+              if (packRes.ok && packJson.status === 'ok' && packJson.data) {
                 allDownloadedFiles.push({ ...packJson.data, packResult: true });
               } else {
-                packErrMsg = packJson.error || JSON.stringify(packJson).slice(0, 200);
+                packErrMsg = packJson.error || `HTTP ${packRes.status}`;
                 console.warn('[TG-Bot] Gofile 打包失败:', packErrMsg);
               }
             } catch (packErr) {
@@ -7174,9 +7536,7 @@ async function transferAlbumCore({ chatId, messageId, albumData, quality, needLr
           }
 
           if (allDownloadedFiles.length === 0) {
-            throw new Error(isEn
-              ? `All tracks in this ${typeLabel.toLowerCase()} are unavailable in the resolving region or failed to download.`
-              : `整张专辑的所有曲目均在当前地区无版权或下载失败，无法转存。`);
+            throw new Error(buildAllFailedAlbumMessage(skippedTracks, typeLabel, isEn));
           }
 
           const packResult = allDownloadedFiles.find(f => f.packResult) || {};
@@ -7194,13 +7554,12 @@ async function transferAlbumCore({ chatId, messageId, albumData, quality, needLr
           lastGofileUrl = downloadPage;
           _lastGofileUrlByChat.set(String(chatId), { url: downloadPage, updatedAt: Date.now() });
 
-          settleCoreQuota(trackFiles.length);
-
           const goTotalDurationSec = ((performance.now() - albumStartTime) / 1000).toFixed(1);
           const totalMb = ((packResult.fileSize || trackFiles.reduce((s, f) => s + (f.fileSize || 0), 0)) / (1024 * 1024)).toFixed(1);
 
+          let linkSent = false;
           if (downloadPage) {
-            const linkSent = await tgCall('sendMessage', {
+            linkSent = await tgCall('sendMessage', {
               chat_id: chatId,
               text: downloadPage,
               disable_web_page_preview: true
@@ -7209,19 +7568,23 @@ async function transferAlbumCore({ chatId, messageId, albumData, quality, needLr
               return false;
             });
 
-            await tgCall('sendMessage', {
+            const detailSent = await tgCall('sendMessage', {
               chat_id: chatId,
               text: isEn
-                ? `☁️ <b>${typeLabel} uploaded to Gofile!</b>\n💿 ${escapeHtml(albumData.name)}\n🎵 ${trackFiles.length} tracks · ${totalMb} MB\n${skippedTracks.length ? `⚠️ ${skippedTracks.length} unavailable skipped\n` : ''}\n🔗 ${escapeHtml(downloadPage)}`
-                : `☁️ <b>整张${typeLabel}已上传至 Gofile！</b>\n💿 ${escapeHtml(albumData.name)}\n🎵 ${trackFiles.length} 首 · ${totalMb} MB\n${skippedTracks.length ? `⚠️ 已跳过 ${skippedTracks.length} 首无版权曲目\n` : ''}\n🔗 ${escapeHtml(downloadPage)}`,
+                ? `☁️ <b>${typeLabel} uploaded to Gofile!</b>\n💿 ${escapeHtml(albumData.name)}\n🎵 ${trackFiles.length} tracks · ${totalMb} MB\n${skippedTracks.length ? `⚠️ ${skippedTracks.length} item(s) skipped (see summary)\n` : ''}\n🔗 ${escapeHtml(downloadPage)}`
+                : `☁️ <b>整张${typeLabel}已上传至 Gofile！</b>\n💿 ${escapeHtml(albumData.name)}\n🎵 ${trackFiles.length} 首 · ${totalMb} MB\n${skippedTracks.length ? `⚠️ 已跳过 ${skippedTracks.length} 条（详见汇总）\n` : ''}\n🔗 ${escapeHtml(downloadPage)}`,
               parse_mode: 'HTML',
               reply_markup: {
                 inline_keyboard: [[
                   { text: isEn ? '☁️ Open Gofile Folder' : '☁️ 打开 Gofile 文件夹', url: downloadPage }
                 ]]
               }
-            }).catch((e) => console.warn('[TG-Bot] Gofile 详细消息发送失败(链接已送达):', e.message));
+            }).then(() => true).catch((e) => {
+              console.warn('[TG-Bot] Gofile 详细消息发送失败(链接已送达):', e.message);
+              return false;
+            });
 
+            linkSent = linkSent || detailSent;
             if (!linkSent) {
               notifyOwnerGofileDone({
                 chatId, albumName: albumData.name, artistName: albumData.artistName,
@@ -7229,6 +7592,10 @@ async function transferAlbumCore({ chatId, messageId, albumData, quality, needLr
                 sizeMb: Number(totalMb), elapsedSec: goTotalDurationSec,
               }).catch(() => {});
             }
+          }
+
+          if (linkSent) {
+            settleCoreQuota(trackFiles.length);
           }
 
           return {
@@ -7240,6 +7607,7 @@ async function transferAlbumCore({ chatId, messageId, albumData, quality, needLr
             skippedTracks,
             totalDurationSec: goTotalDurationSec,
             gofileUrl: downloadPage,
+            gofileDelivered: linkSent,
             lastGofileUrl,
             gofileFolderId: parentFolder,
             gofileGuestToken: guestToken,
@@ -7252,7 +7620,7 @@ async function transferAlbumCore({ chatId, messageId, albumData, quality, needLr
         if (deliveryMode === 'zip') {
           // 3.A 全辑单个 ZIP 模式：并发下载所有单曲，然后打包并零拷贝极速直传
           let completedCount = 0;
-          await pMap(albumData.tracks, TG_TRACK_CONCURRENCY, async (track, i) => {
+          await pMap(audioTracks, TG_TRACK_CONCURRENCY, async (track, i) => {
             const trackOrder = i + 1;
             try {
             const relDate = albumData.releaseDate || track.releaseDate || '';
@@ -7266,7 +7634,7 @@ async function transferAlbumCore({ chatId, messageId, albumData, quality, needLr
                 albumArtist: albumData.artistName,
                 trackNumber: track.trackNumber || trackOrder,
                 discNumber: track.discNumber || albumData.discNumber || 1,
-                totalTracks: totalTracks,
+                totalTracks: totalAudioTracks,
                 releaseDate: relDate,
                 date: relDate,
                 genre: albumData.genre || track.genre || '',
@@ -7296,43 +7664,44 @@ async function transferAlbumCore({ chatId, messageId, albumData, quality, needLr
                   body: JSON.stringify(payload),
                   signal: AbortSignal.timeout(420000)
                 });
-                const data = await res.json();
-                if (data.status !== 'ok' || !data.data) {
-                  throw new Error(data.error || (isEn ? 'Transfer service error' : '解析异常'));
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || data.status !== 'ok' || !data.data) {
+                  throw makeTransferError(data, res.status, isEn);
                 }
                 allDownloadedFiles.push({ ...data.data, track, orderIndex: trackOrder });
                 completedCount++;
-                try {
-                  await tgCall('editMessageText', {
-                    chat_id: chatId,
-                    message_id: messageId,
-                    text: isEn
-                      ? `${progressPrefix}⏳ <b>Downloading & tagging ${typeLabel.toLowerCase()} [${completedCount}/${totalTracks}]</b>\n🎵 ${escapeHtml(track.name)}${skippedTracks.length ? `\n(${skippedTracks.length} unavailable skipped)` : ''}`
-                      : `${progressPrefix}⏳ <b>正在高速打包全辑 [${completedCount}/${totalTracks}]</b>\n🎵 ${escapeHtml(track.name)}${skippedTracks.length ? `\n(已跳过 ${skippedTracks.length} 首不可用歌曲)` : ''}`,
-                    parse_mode: 'HTML'
-                  });
-                } catch {}
+                await tgCall('editMessageText', {
+                  chat_id: chatId,
+                  message_id: messageId,
+                  text: isEn
+                    ? `${progressPrefix}⏳ <b>Downloading & tagging ${typeLabel.toLowerCase()} [${completedCount}/${totalAudioTracks}]</b>\n🎵 ${escapeHtml(track.name)}${skippedTracks.length ? `\n(${skippedTracks.length} skipped)` : ''}`
+                    : `${progressPrefix}⏳ <b>正在高速打包全辑 [${completedCount}/${totalAudioTracks}]</b>\n🎵 ${escapeHtml(track.name)}${skippedTracks.length ? `\n(已跳过 ${skippedTracks.length} 条)` : ''}`,
+                  parse_mode: 'HTML'
+                }).catch(() => {});
                 break;
               } catch (trackErr) {
-                if (retry === 0) {
-                  console.warn(`[TG-Bot] 专辑曲目 [${trackOrder}/${totalTracks}] ${track.name} 下载异常，1.5秒后重试: ${trackErr.message}`);
-                  await new Promise(r => setTimeout(r, 1500));
-                } else {
-                  console.warn(`[TG-Bot] 专辑曲目 [${trackOrder}/${totalTracks}] 下载跳过:`, track.name, trackErr.message);
-                  skippedTracks.push({ track, error: trackErr.message });
+                const errInfo = classifyTransferError(trackErr, trackErr?.httpStatus);
+                const errMsg = errInfo.userMessage(isEn);
+                // 土区无资源、MV、会话异常、纯 M4P 立即跳过，绝不等 1.5s 无效重试
+                if (!errInfo.retryable || retry > 0) {
+                  console.warn(`[TG-Bot] 专辑曲目 [${trackOrder}/${totalAudioTracks}] 下载跳过 (${errInfo.category}):`, track.name, errMsg);
+                  skippedTracks.push({ track, category: errInfo.category, error: errMsg });
+                  break;
                 }
+                console.warn(`[TG-Bot] 专辑曲目 [${trackOrder}/${totalAudioTracks}] ${track.name} 下载异常 (${errInfo.category})，1.5秒后重试: ${errMsg}`);
+                await new Promise(r => setTimeout(r, 1500));
               }
             }
             } catch (outerErr) {
-              console.warn(`[TG-Bot] 专辑曲目 [${trackOrder}/${totalTracks}] ${track?.name} 彻底失败:`, outerErr.message);
-              skippedTracks.push({ track, error: outerErr.message });
+              const errInfo = classifyTransferError(outerErr, outerErr?.httpStatus);
+              const errMsg = errInfo.userMessage(isEn);
+              console.warn(`[TG-Bot] 专辑曲目 [${trackOrder}/${totalAudioTracks}] ${track?.name} 彻底失败:`, errMsg);
+              skippedTracks.push({ track, category: errInfo.category, error: errMsg });
             }
           });
 
           if (allDownloadedFiles.length === 0) {
-            throw new Error(isEn
-              ? `All tracks in this ${typeLabel.toLowerCase()} are unavailable in the resolving region or failed to download.`
-              : `整张专辑的所有曲目均在当前地区无版权或下载失败，无法转存。`);
+            throw new Error(buildAllFailedAlbumMessage(skippedTracks, typeLabel, isEn));
           }
 
           allDownloadedFiles.sort((a, b) => a.orderIndex - b.orderIndex);
@@ -7344,7 +7713,7 @@ async function transferAlbumCore({ chatId, messageId, albumData, quality, needLr
               ? `⏳ <b>Packaging ${allDownloadedFiles.length} downloaded tracks into ${typeLabel.toLowerCase()} ZIP archive...</b>`
               : `⏳ <b>正在将成功下载的 ${allDownloadedFiles.length} 首曲目打包为全辑 ZIP 压缩包...</b>`,
             parse_mode: 'HTML'
-          });
+          }).catch(() => {});
 
           const finRes = await fetch(CLOUD_API, {
             method: 'POST',
@@ -7379,9 +7748,9 @@ async function transferAlbumCore({ chatId, messageId, albumData, quality, needLr
             // 大专辑（如 100+ 曲）多卷打包可能耗时数分钟，放宽至 900s 防止中途超时
             signal: AbortSignal.timeout(900000)
           });
-          const finData = await finRes.json();
-          if (finData.status !== 'ok' || !finData.data) {
-            throw new Error(isEn ? `Failed to package ${typeLabel} ZIP: ${finData.error || 'Unknown error'}` : `封装全辑 ZIP 失败: ${finData.error || '未知错误'}`);
+          const finData = await finRes.json().catch(() => ({}));
+          if (!finRes.ok || finData.status !== 'ok' || !finData.data) {
+            throw new Error(isEn ? `Failed to package ${typeLabel} ZIP: ${finData.error || `HTTP ${finRes.status}`}` : `封装全辑 ZIP 失败: ${finData.error || `HTTP ${finRes.status}`}`);
           }
 
           const zipParts = Array.isArray(finData.data.zipParts) && finData.data.zipParts.length ? finData.data.zipParts : null;
@@ -7419,17 +7788,18 @@ async function transferAlbumCore({ chatId, messageId, albumData, quality, needLr
             if (!gfUrl) throw new Error('Gofile 降级上传未返回分享链接');
             lastGofileUrl = gfUrl;
             _lastGofileUrlByChat.set(String(chatId), { url: gfUrl, updatedAt: Date.now() });
-            settleCoreQuota(allDownloadedFiles.length);
             const goTotalDurationSec = ((performance.now() - albumStartTime) / 1000).toFixed(1);
-            await tgCall('sendMessage', { chat_id: chatId, text: gfUrl, disable_web_page_preview: true }).catch(() => {});
-            await tgCall('sendMessage', {
+            const sentUrl = await tgCall('sendMessage', { chat_id: chatId, text: gfUrl, disable_web_page_preview: true }).then(() => true).catch(() => false);
+            const sentCard = await tgCall('sendMessage', {
               chat_id: chatId,
               text: isEn
                 ? `☁️ <b>${typeLabel} uploaded to Gofile (TG 2GB limit fallback)!</b>\n💿 ${escapeHtml(albumData.name)}\n🎵 ${allDownloadedFiles.length} tracks · ${totalZipMb} MB\n🔗 ${escapeHtml(gfUrl)}`
                 : `☁️ <b>${typeLabel}已自动降级上传至 Gofile（超 TG 2GB 上限）！</b>\n💿 ${escapeHtml(albumData.name)}\n🎵 ${allDownloadedFiles.length} 首 · ${totalZipMb} MB\n🔗 ${escapeHtml(gfUrl)}`,
               parse_mode: 'HTML',
               reply_markup: { inline_keyboard: [[{ text: isEn ? '☁️ Open Gofile Folder' : '☁️ 打开 Gofile 文件夹', url: gfUrl }]] }
-            }).catch(() => {});
+            }).then(() => true).catch(() => false);
+            const delivered = sentUrl || sentCard;
+            if (delivered) settleCoreQuota(allDownloadedFiles.length);
             return {
               ok: true,
               allGroupMsgIds: [],
@@ -7439,6 +7809,7 @@ async function transferAlbumCore({ chatId, messageId, albumData, quality, needLr
               skippedTracks,
               totalDurationSec: goTotalDurationSec,
               gofileUrl: gfUrl,
+              gofileDelivered: delivered,
               lastGofileUrl,
               gofileFolderId: gfFolder,
               gofileGuestToken: gfToken,
@@ -7459,12 +7830,12 @@ async function transferAlbumCore({ chatId, messageId, albumData, quality, needLr
               ? `${progressPrefix}🚀 <b>${typeLabel} ZIP ready (${totalZipMb} MB, ${zipPartList.length} ${zipPartList.length > 1 ? 'parts' : 'part'}), archiving via official Local Bot API...</b>`
               : `${progressPrefix}🚀 <b>全辑 ZIP 封装就绪 (${totalZipMb} MB，${zipPartList.length} 卷${zipPartList.length > 1 ? '分卷' : ''})，正在通过官方 Local Bot API 专线归档并推送...</b>`,
             parse_mode: 'HTML'
-          });
+          }).catch(() => {});
 
           const baseCaption = safeCaption(
 `📦 <b>${escapeHtml(albumData.name)} [${typeLabel}ZIP]</b>
 👤 ${isEn ? 'Artist: ' : '艺人：'}${escapeHtml(albumData.artistName)}
-🎵 ${isEn ? `Tracks: ${allDownloadedFiles.length}${skippedTracks.length ? ` (${skippedTracks.length} unavailable skipped)` : ''}` : `曲目数：共 ${allDownloadedFiles.length} 首${skippedTracks.length ? ` (已跳过 ${skippedTracks.length} 首无版权歌曲)` : ''}`}
+🎵 ${isEn ? `Tracks: ${allDownloadedFiles.length}${skippedTracks.length ? ` (${skippedTracks.length} skipped)` : ''}` : `曲目数：共 ${allDownloadedFiles.length} 首${skippedTracks.length ? ` (已跳过 ${skippedTracks.length} 条)` : ''}`}
 🎧 ${isEn ? 'Format: ' : '规格：'}${escapeHtml(quality)}
 
 ${artistTag} ${albumTag} #${typeLabel}ZIP`);
@@ -7482,7 +7853,7 @@ ${artistTag} ${albumTag} #${typeLabel}ZIP`);
                 ? safeCaption(
 `📦 <b>${escapeHtml(albumData.name)} [${typeLabel}ZIP ${zi + 1}/${zipPartList.length}]</b>
 👤 ${isEn ? 'Artist: ' : '艺人：'}${escapeHtml(albumData.artistName)}
-🎵 ${isEn ? `Tracks: ${partTrackCount} in part / ${allDownloadedFiles.length} total${skippedTracks.length ? ` (${skippedTracks.length} unavailable skipped)` : ''}` : `曲目数：本卷 ${partTrackCount} 首 / 共 ${allDownloadedFiles.length} 首${skippedTracks.length ? ` (已跳过 ${skippedTracks.length} 首无版权歌曲)` : ''}`}
+🎵 ${isEn ? `Tracks: ${partTrackCount} in part / ${allDownloadedFiles.length} total${skippedTracks.length ? ` (${skippedTracks.length} skipped)` : ''}` : `曲目数：本卷 ${partTrackCount} 首 / 共 ${allDownloadedFiles.length} 首${skippedTracks.length ? ` (已跳过 ${skippedTracks.length} 条)` : ''}`}
 🎧 ${isEn ? 'Format: ' : '规格：'}${escapeHtml(quality)}
 
 ${artistTag} ${albumTag} #${typeLabel}ZIP`)
@@ -7554,16 +7925,16 @@ ${artistTag} ${albumTag} #${typeLabel}ZIP`)
         }
 
         // 3.B 原生音频合辑 (MediaGroup 播放列表组合消息，黄金平衡规划 + 流水线预取)
-        const chunkPlans = planAlbumChunks(totalTracks);
+        const chunkPlans = planAlbumChunks(totalAudioTracks);
         const allGroupMsgIds = [];
         let hasSendFailure = false;
         let trackOffset = 0;
 
-        // 预先规划各分组曲目元信息
+        // 预先规划各分组曲目元信息（仅包含音频曲目）
         const chunkTrackGroups = [];
         for (let i = 0; i < chunkPlans.length; i++) {
           const size = chunkPlans[i];
-          const tracks = albumData.tracks.slice(trackOffset, trackOffset + size);
+          const tracks = audioTracks.slice(trackOffset, trackOffset + size);
           chunkTrackGroups.push({
             chunkIdx: i,
             chunkSize: size,
@@ -7590,7 +7961,7 @@ ${artistTag} ${albumTag} #${typeLabel}ZIP`)
                 albumArtist: albumData.artistName,
                 trackNumber: track.trackNumber || globalIdx,
                 discNumber: track.discNumber || albumData.discNumber || 1,
-                totalTracks: totalTracks,
+                totalTracks: totalAudioTracks,
                 releaseDate: relDate,
                 date: relDate,
                 genre: albumData.genre || track.genre || '',
@@ -7619,22 +7990,25 @@ ${artistTag} ${albumTag} #${typeLabel}ZIP`)
                   body: JSON.stringify(payload),
                   signal: AbortSignal.timeout(420000)
                 });
-                const data = await res.json();
-                if (data.status !== 'ok' || !data.data) {
-                  throw new Error(data.error || (isEn ? 'Transfer service error' : '解析异常'));
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || data.status !== 'ok' || !data.data) {
+                  throw makeTransferError(data, res.status, isEn);
                 }
                 const fileObj = { ...data.data, track, orderIndex: globalIdx };
                 chunkFiles.push(fileObj);
                 allDownloadedFiles.push(fileObj);
                 break;
               } catch (trackErr) {
-                if (retry === 0) {
-                  console.warn(`[TG-Bot] 专辑曲目 [${globalIdx}/${totalTracks}] ${track.name} 下载异常，1.5秒后重试: ${trackErr.message}`);
-                  await new Promise(r => setTimeout(r, 1500));
-                } else {
-                  console.warn(`[TG-Bot] 专辑曲目 [${globalIdx}/${totalTracks}] 下载跳过:`, track.name, trackErr.message);
-                  skippedTracks.push({ track, error: trackErr.message });
+                const errInfo = classifyTransferError(trackErr, trackErr?.httpStatus);
+                const errMsg = errInfo.userMessage(isEn);
+                // 土区无资源、MV、会话异常、纯 M4P 立即跳过，禁止等待 1.5s 无效重试
+                if (!errInfo.retryable || retry > 0) {
+                  console.warn(`[TG-Bot] 专辑曲目 [${globalIdx}/${totalAudioTracks}] 下载跳过 (${errInfo.category}):`, track.name, errMsg);
+                  skippedTracks.push({ track, category: errInfo.category, error: errMsg });
+                  break;
                 }
+                console.warn(`[TG-Bot] 专辑曲目 [${globalIdx}/${totalAudioTracks}] ${track.name} 下载异常 (${errInfo.category})，1.5秒后重试: ${errMsg}`);
+                await new Promise(r => setTimeout(r, 1500));
               }
             }
           });
@@ -7653,10 +8027,10 @@ ${artistTag} ${albumTag} #${typeLabel}ZIP`)
             chat_id: chatId,
             message_id: messageId,
             text: isEn
-              ? `⏳ <b>Batch downloading ${typeLabel.toLowerCase()} [Card #${chunkIdx + 1}/${chunkTrackGroups.length}] (${group.startNum}-${group.endNum}/${totalTracks})</b>\n💿 ${escapeHtml(albumData.name)} [${quality}]`
-              : `${progressPrefix}⏳ <b>正在高速转存全辑 [第 ${chunkIdx + 1}/${chunkTrackGroups.length} 组卡片] (${group.startNum}-${group.endNum}/${totalTracks})</b>\n💿 ${escapeHtml(albumData.name)} [${quality}]`,
+              ? `⏳ <b>Batch downloading ${typeLabel.toLowerCase()} [Card #${chunkIdx + 1}/${chunkTrackGroups.length}] (${group.startNum}-${group.endNum}/${totalAudioTracks})</b>\n💿 ${escapeHtml(albumData.name)} [${quality}]`
+              : `${progressPrefix}⏳ <b>正在高速转存全辑 [第 ${chunkIdx + 1}/${chunkTrackGroups.length} 组卡片] (${group.startNum}-${group.endNum}/${totalAudioTracks})</b>\n💿 ${escapeHtml(albumData.name)} [${quality}]`,
             parse_mode: 'HTML'
-          });
+          }).catch(() => {});
 
           const chunkDownloadedFiles = await nextDownloadPromise;
           pendingChunkDownload = null;
@@ -7844,16 +8218,14 @@ ${artistTag} ${albumTag} #${typeLabel}`);
         }
 
         if (allDownloadedFiles.length === 0) {
-          throw new Error(isEn
-            ? `All tracks in this ${typeLabel.toLowerCase()} are unavailable in the resolving region or failed to download.`
-            : `整张专辑的所有曲目均在当前地区无版权或下载失败，无法转存。`);
+          throw new Error(buildAllFailedAlbumMessage(skippedTracks, typeLabel, isEn));
         }
 
         // 频道归档全部完成（私聊推送由调用方统一执行，保证批量场景最后一起发送）
         if (allGroupMsgIds.length === 0) {
           throw new Error(isEn
-            ? `All tracks in this ${typeLabel.toLowerCase()} are unavailable in the resolving region or failed to download.`
-            : `整张专辑的所有曲目均在当前地区无版权或下载失败，无法转存。`);
+            ? `Downloaded ${allDownloadedFiles.length} tracks but failed to archive media to Telegram channel.`
+            : `已下载 ${allDownloadedFiles.length} 首曲目，但归档上传至 Telegram 频道全部失败，请稍后重试。`);
         }
 
         // 仅当全部曲目下载成功且无任何降级发送失败时写入永久缓存，杜绝残缺专辑入库
@@ -7953,10 +8325,11 @@ async function showAlbumTracks(chatId, albumData, lang = 'zh', messageId = null,
     const t = visibleTracks[i];
     const num = t.trackNumber || (startIdx + i + 1);
     const checked = selection.has(String(t.id));
-    const title = `${num}. ${t.name || 'Track'}`;
+    const isMv = t.isMv || t.type === 'music-videos';
+    const title = isMv ? `🎬 ${num}. ${t.name || 'MV'}` : `${num}. ${t.name || 'Track'}`;
     inlineKeyboard.push([
       { text: checked ? '✅' : '⬜', callback_data: `tsel:${albumData.albumId}:${t.id}` },
-      { text: title.length > 26 ? title.slice(0, 24) + '..' : title, callback_data: `pick:${t.id}:${albumData.albumId}` }
+      { text: title.length > 26 ? title.slice(0, 24) + '..' : title, callback_data: isMv ? `mv_pick:${t.id}` : `pick:${t.id}:${albumData.albumId}` }
     ]);
   }
 
@@ -9086,8 +9459,8 @@ ${quotaText}
 
     const parsed = parseAppleMusicUrl(text);
     if (!parsed) {
-      // 支持直接在 TG 机器人中输入关键词搜索歌曲/专辑/MV/艺人（支持「mv 关键词」或「关键词 mv」直达纯 MV 搜索）
-      if (!text.startsWith('/') && !/^https?:\/\//i.test(text) && text.length >= 2 && text.length <= 80) {
+      // 支持直接在 TG 机器人中输入关键词搜索歌曲/专辑/MV/艺人（允许单字中文/CJK 歌名，屏蔽纯标点与单英文字母噪音）
+      if (isValidSearchQuery(text)) {
         const mvOnlyTerm = extractMvOnlySearchTerm(text);
         if (mvOnlyTerm) {
           await handleMvKeywordSearch(chatId, mvOnlyTerm, userLang);
@@ -10227,32 +10600,90 @@ ${quotaText}
     }
 
     if (data.startsWith('mv_dl:')) {
-      const [, deliveryRaw, idxRaw] = data.split(':');
+      const [, deliveryRaw, idxRaw, encodedMvId] = data.split(':');
       const delivery = deliveryRaw === 'gofile' ? 'gofile' : 'tg';
       const presetIdx = parseInt(idxRaw, 10);
-      if (!session?.isMv || !session.mvData) {
+      let mvData = (session?.isMv && session.mvData) ? session.mvData : null;
+      const targetMvId = String(mvData?.mvId || encodedMvId || '').trim();
+      if (!mvData && !targetMvId) {
         await tgCall('answerCallbackQuery', {
           callback_query_id: cb.id,
           text: isEn ? 'Session expired. Please resend the MV link.' : '面板已过期，请重新发送 MV 链接。',
           show_alert: true
-        });
+        }).catch(() => {});
         return;
       }
+
+      const mvLockKey = `${chatId}:${targetMvId}`;
+      if (activeMvDownloads.has(mvLockKey)) {
+        await tgCall('answerCallbackQuery', {
+          callback_query_id: cb.id,
+          text: isEn ? 'This MV is already being processed, please wait.' : '该 MV 正在处理中，请稍候',
+          show_alert: true
+        }).catch(() => {});
+        return;
+      }
+      // 立即加用户+MV 级防重入锁（涵盖重启后自动拉取详情阶段），防止连点扣双份配额
+      activeMvDownloads.add(mvLockKey);
+
+      const fromId = cb.from?.id || chatId;
+      const userName = cb.from?.username ? `@${cb.from.username}` : (cb.from?.first_name || String(fromId));
+
+      if (!mvData) {
+        await tgCall('answerCallbackQuery', {
+          callback_query_id: cb.id,
+          text: isEn ? 'Refreshing MV info and starting...' : '正在恢复 MV 面板并开始处理...'
+        }).catch(() => {});
+        (async () => {
+          try {
+            const recovered = await fetchMvDetails(targetMvId, 'tr', userLang);
+            userSessions.set(sessionKey, {
+              isMv: true,
+              mvData: recovered,
+              lang: userLang,
+              createdAt: Date.now()
+            });
+            const safeIdx = Number.isInteger(presetIdx) && presetIdx >= 0 && presetIdx < recovered.presets.length ? presetIdx : 0;
+            await handleMvDownload({
+              chatId,
+              userId: fromId,
+              isOwner,
+              mvData: recovered,
+              presetIdx: safeIdx,
+              delivery,
+              userLang,
+              userName
+            });
+          } catch (recoverErr) {
+            await tgCall('sendMessage', {
+              chat_id: chatId,
+              text: isEn
+                ? `❌ <b>Failed to recover MV task:</b> ${escapeHtml(recoverErr.message)}`
+                : `❌ <b>恢复 MV 任务失败：</b> ${escapeHtml(recoverErr.message)}`,
+              parse_mode: 'HTML'
+            }).catch(() => {});
+          } finally {
+            activeMvDownloads.delete(mvLockKey);
+          }
+        })();
+        return;
+      }
+
       await tgCall('answerCallbackQuery', {
         callback_query_id: cb.id,
         text: isEn ? 'Starting MV task...' : '已加入 MV 处理队列'
-      });
-      const fromId = cb.from?.id || chatId;
-      const userName = cb.from?.username ? `@${cb.from.username}` : (cb.from?.first_name || String(fromId));
+      }).catch(() => {});
       void handleMvDownload({
         chatId,
         userId: fromId,
         isOwner,
-        mvData: session.mvData,
+        mvData,
         presetIdx,
         delivery,
         userLang,
         userName
+      }).finally(() => {
+        activeMvDownloads.delete(mvLockKey);
       });
       return;
     }
@@ -10390,7 +10821,7 @@ ${quotaText}
         else selection.add(String(trackId));
       } else if (data.startsWith('tsel_all:')) {
         if (albumData) {
-          albumData.tracks.forEach(t => selection.add(String(t.id)));
+          albumData.tracks.filter(t => !t.isMv && t.type !== 'music-videos').forEach(t => selection.add(String(t.id)));
         }
       } else if (data.startsWith('tsel_none:')) {
         selection.clear();
@@ -10408,10 +10839,10 @@ ${quotaText}
       return;
     }
 
-    // 返回专辑主菜单
+    // 返回专辑主菜单（重绘后回写 userSessions，修复返回后点击按钮报会话过期）
     if (data.startsWith('aback:')) {
       const albumId = data.split(':')[1];
-      await tgCall('answerCallbackQuery', { callback_query_id: cb.id });
+      await tgCall('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {});
       let albumData = session?.albumData;
       if (!albumData) {
         try {
@@ -10421,13 +10852,38 @@ ${quotaText}
         } catch {}
       }
       if (albumData) {
-        const card = buildAlbumCard(albumData, session?.quality || 'Lossless', session?.needLrc ?? true, session?.deliveryMode || 'zip', userLang, isOwner, session?.backArtistId || null, session?.needTranslate || false, session?.embedLyricsMode || 'lrc', session?.saveLyricsFormats || [], session?.needRuby || false, session?.rubyMode || 'roman', chatId);
+        const quality = session?.quality || 'Lossless';
+        const needLrc = session?.needLrc ?? true;
+        const deliveryMode = session?.deliveryMode || 'zip';
+        const backArtistId = session?.backArtistId || null;
+        const needTranslate = session?.needTranslate || false;
+        const embedLyricsMode = session?.embedLyricsMode || 'lrc';
+        const saveLyricsFormats = Array.isArray(session?.saveLyricsFormats) ? session.saveLyricsFormats : [];
+        const needRuby = session?.needRuby || false;
+        const rubyMode = session?.rubyMode || 'roman';
+        const card = buildAlbumCard(albumData, quality, needLrc, deliveryMode, userLang, isOwner, backArtistId, needTranslate, embedLyricsMode, saveLyricsFormats, needRuby, rubyMode, chatId);
         await tgCall('editMessageText', {
           chat_id: chatId,
           message_id: messageId,
           text: card.text,
           parse_mode: 'HTML',
           reply_markup: card.reply_markup
+        }).catch(() => {});
+        userSessions.set(sessionKey, {
+          ...(session || {}),
+          isAlbum: true,
+          albumData,
+          quality,
+          needLrc,
+          deliveryMode,
+          backArtistId,
+          needTranslate,
+          embedLyricsMode,
+          saveLyricsFormats,
+          needRuby,
+          rubyMode,
+          lang: userLang,
+          createdAt: Date.now()
         });
       }
       return;
@@ -11138,4 +11594,11 @@ export {
   noteChatRateLimit,
   isGroupChatId,
   _resetChatPacersForTest,
+  classifyTransferError,
+  makeTransferError,
+  formatSkippedTracksSummary,
+  buildAllFailedAlbumMessage,
+  isValidSearchQuery,
+  parseAppleMusicUrl,
+  BotTaskQueue,
 };

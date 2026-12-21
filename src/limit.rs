@@ -160,8 +160,14 @@ impl ClientLimit {
 
     /// 计入一个请求；超出时返回还要等多久才有配额
     pub fn check(&self, ip: IpAddr) -> Result<(), Duration> {
+        self.check_with_stamp(ip).map(|_| ())
+    }
+
+    /// 计入一个请求并返回本次记录的时间戳（`per_minute == 0` 时为 `None`），
+    /// 供后续排队超时或槽位满载返回 503 时精确回滚配额
+    fn check_with_stamp(&self, ip: IpAddr) -> Result<Option<Instant>, Duration> {
         if self.per_minute == 0 {
-            return Ok(());
+            return Ok(None);
         }
         let key = bucket_ip(ip);
         let (mut inner, now) = self.lock_with_now();
@@ -179,7 +185,49 @@ impl ClientLimit {
             return Err(*sent.front().expect("window is full") + WINDOW - now);
         }
         sent.push_back(now);
-        Ok(())
+        Ok(Some(now))
+    }
+
+    /// 回滚之前由 [`Self::check_with_stamp`] 扣掉的单次速率计数（排队等待并发槽位超时返回 503 或被取消时调用）
+    fn refund(&self, ip: IpAddr, stamp: Instant) {
+        if self.per_minute == 0 {
+            return;
+        }
+        let key = bucket_ip(ip);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let empty = if let Some(sent) = inner.sent.get_mut(&key) {
+            if let Some(pos) = sent.iter().rposition(|&t| t == stamp) {
+                sent.remove(pos);
+            }
+            sent.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            inner.sent.remove(&key);
+        }
+    }
+}
+
+/// 速率计数预扣守卫：在拿到并发名额并正式执行前若因排队超时（503）、槽位满载或客户端取消而提前退出，
+/// `Drop` 自动回滚本次扣掉的速率配额，避免误伤正常用户配额。
+struct RateReservation<'a> {
+    limit: &'a ClientLimit,
+    ip: IpAddr,
+    stamp: Option<Instant>,
+}
+
+impl RateReservation<'_> {
+    fn commit(mut self) {
+        self.stamp = None;
+    }
+}
+
+impl Drop for RateReservation<'_> {
+    fn drop(&mut self) {
+        if let Some(stamp) = self.stamp.take() {
+            self.limit.refund(self.ip, stamp);
+        }
     }
 }
 
@@ -231,19 +279,25 @@ async fn apply(limit: &ClientLimit, request: Request, next: Next) -> Response<Bo
     let Some(ip) = limit.client_ip(request.headers(), peer) else {
         return next.run(request).await;
     };
-    match limit.check(ip) {
-        Ok(()) => {
+    match limit.check_with_stamp(ip) {
+        Ok(stamp) => {
+            let reservation = RateReservation { limit, ip, stamp };
             let slots = match limit.slots(ip) {
                 Ok(Some(slots)) => slots,
-                Ok(None) => return next.run(request).await,
+                Ok(None) => {
+                    reservation.commit();
+                    return next.run(request).await;
+                }
                 Err(()) => return busy_response(format!("client {ip} slot table full")),
             };
-            // 处理函数返回前已读完上游响应，名额占到这里为止；排队超时返回 503 防连接堆积 DoS
+            // 处理函数返回前已读完上游响应，名额占到这里为止；排队超时返回 503 防连接堆积 DoS，
+            // 同时通过 reservation Drop 自动回滚刚扣掉的速率配额
             let queued = Instant::now();
             let _permit = match tokio::time::timeout(limit.queue_timeout, slots.acquire_owned()).await {
                 Ok(Ok(permit)) => permit,
                 Ok(Err(_)) | Err(_) => return busy_response(format!("client {ip} queue timeout")),
             };
+            reservation.commit();
             let waited = queued.elapsed();
             let mut response = next.run(request).await;
             if waited >= QUEUED_MIN {
@@ -435,5 +489,92 @@ mod tests {
         assert_eq!(parse_ip_header(" ").unwrap(), None);
         assert_eq!(parse_ip_header("CF-Connecting-IP").unwrap().as_deref(), Some("cf-connecting-ip"));
         assert!(parse_ip_header("bad header").is_err());
+    }
+
+    #[tokio::test]
+    async fn test_queue_timeout_refunds_rate_quota() {
+        use axum::routing::get;
+        use axum::Router;
+
+        let mut limit = ClientLimit::new(2, 1, Some("x-real-ip"), true);
+        limit.queue_timeout = Duration::from_millis(60);
+        let limit = Arc::new(limit);
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let g = gate.clone();
+        let lim = limit.clone();
+        let app = Router::new()
+            .route(
+                "/slow",
+                get(move || {
+                    let g = g.clone();
+                    async move {
+                        g.notified().await;
+                        "ok"
+                    }
+                }),
+            )
+            .route("/fast", get(|| async { "ok" }))
+            .route_layer(axum::middleware::from_fn(move |req, next| {
+                let lim = lim.clone();
+                async move { apply(&lim, req, next).await }
+            }));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+                .await
+                .unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let ip = "198.51.100.55";
+
+        // 1. 第一个慢请求占住唯一并发名额（消耗 1/2 速率配额）
+        let slow_fut = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .get(format!("http://{addr}/slow"))
+                    .header("x-real-ip", ip)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // 2. 第二个请求排队等待并发槽位超时返回 503，刚扣掉的速率计数必须回滚
+        let busy = client
+            .get(format!("http://{addr}/fast"))
+            .header("x-real-ip", ip)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // 3. 放行第一个慢请求
+        gate.notify_one();
+        assert_eq!(slow_fut.await.unwrap(), StatusCode::OK);
+
+        // 4. 速率配额仅消耗了 1/2，因此下一次请求必须放行（200），再下一次才触达 429
+        let ok = client
+            .get(format!("http://{addr}/fast"))
+            .header("x-real-ip", ip)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK, "503 queue timeout must have refunded the rate quota");
+
+        let limited = client
+            .get(format!("http://{addr}/fast"))
+            .header("x-real-ip", ip)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        server.abort();
     }
 }

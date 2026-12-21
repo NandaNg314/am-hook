@@ -21,6 +21,15 @@ import { promisify } from 'node:util';
 process.env.AM_CLOUD_NO_LISTEN = '1';
 
 const {
+  server,
+  createServiceError,
+  getGofileServer,
+  markGofileServerFailed,
+  _resetGofileServerState,
+  assertDecryptedAudioPlayable,
+  DISK_GUARD_OWN_PREFIXES,
+  isDiskGuardCleanable,
+  isCleanableTmpEntry,
   tagMp4,
   defragMp4Buffer,
   defragAndTagMp4File,
@@ -701,6 +710,351 @@ async function testStreamingMp4AgainstLegacyAndAtmos() {
   }
 }
 
+async function testDiskGuardAndCleanableTmpPrefixes() {
+  console.log('5. 验证 DISK_GUARD_OWN_PREFIXES / isDiskGuardCleanable / isCleanableTmpEntry 覆盖全部临时前缀...');
+  const requiredPrefixes = [
+    'am_up_',
+    'am_defrag_',
+    'am_defrag_out_',
+    'am_wp_',
+    'am_xfer_',
+    'am_single_',
+    'am_mv_',
+    'am_tg_',
+    'am_tg_mv_'
+  ];
+  const now = Date.now();
+  for (const p of requiredPrefixes) {
+    assert.ok(DISK_GUARD_OWN_PREFIXES.includes(p), `DISK_GUARD_OWN_PREFIXES 缺少 ${p}`);
+    assert.equal(isDiskGuardCleanable(`${p}sample123`, now, now), true, `isDiskGuardCleanable 必须命中 ${p}`);
+    assert.equal(isCleanableTmpEntry(`${p}sample123`), true, `isCleanableTmpEntry 必须命中 ${p}`);
+  }
+  assert.equal(isDiskGuardCleanable('unrelated_dir_123', 0, now), false, '不得误删未知前缀');
+  assert.equal(isDiskGuardCleanable('fresh_upload.zip', now - 1000, now), false, '不得误删 30 分钟内的新鲜 zip');
+  assert.equal(isDiskGuardCleanable('stale_upload.zip', now - 40 * 60 * 1000, now), true, '超过 30 分钟的旧 zip 应允许清理');
+  assert.equal(server.requestTimeout, 1900000, 'server.requestTimeout 必须对齐大文件上传上限 1900000ms');
+  console.log('✔ 磁盘守卫前缀覆盖与 requestTimeout 校验通过');
+}
+
+async function testGofileBlacklistRotationAndAbortSignal() {
+  console.log('6. 验证 Gofile 节点黑名单跳过/轮换 + postMultipartFileStream 外部 signal 中止...');
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/servers') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        status: 'ok',
+        data: { servers: [{ name: 'store-bad' }, { name: 'store-a' }, { name: 'store-b' }] }
+      }));
+      return;
+    }
+    if (req.url === '/slow-upload') {
+      // 故意不读取/不响应，等待客户端 signal 主动中止
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const origApi = process.env.GOFILE_SERVERS_API;
+  const dir = await makeTempDir('am_gf_abort_');
+  try {
+    process.env.GOFILE_SERVERS_API = `http://127.0.0.1:${srv.address().port}/servers`;
+    _resetGofileServerState();
+    markGofileServerFailed('store-bad');
+    const p1 = await getGofileServer();
+    const p2 = await getGofileServer();
+    const p3 = await getGofileServer();
+    assert.notEqual(p1, 'store-bad');
+    assert.notEqual(p2, 'store-bad');
+    assert.notEqual(p3, 'store-bad');
+    assert.notEqual(p1, p2, '健康节点列表应在多节点间轮换');
+
+    // 验证 postMultipartFileStream 支持外部 signal 中止
+    const bigFile = path.join(dir, 'abort_me.bin');
+    await fs.promises.writeFile(bigFile, Buffer.alloc(1024 * 1024, 0x2a));
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(new Error('user aborted upload')), 50).unref?.();
+    await assert.rejects(
+      () => postMultipartFileStream(`http://127.0.0.1:${srv.address().port}/slow-upload`, bigFile, {
+        fileName: 'abort_me.bin',
+        timeoutMs: 15000,
+        signal: ac.signal
+      }),
+      (err) => err && (err.name === 'AbortError' || /user aborted upload/i.test(err.message))
+    );
+  } finally {
+    if (origApi === undefined) delete process.env.GOFILE_SERVERS_API;
+    else process.env.GOFILE_SERVERS_API = origApi;
+    _resetGofileServerState();
+    srv.closeAllConnections?.();
+    await new Promise((r) => srv.close(r));
+    await fs.promises.rm(dir, { recursive: true, force: true });
+  }
+  console.log('✔ Gofile 黑名单轮换与流式上传 signal 中止通过');
+}
+
+async function testStructuredErrorsAndTransientAudioRetry() {
+  console.log('7. 验证统一错误契约 (451/422 MEDIA_TYPE_MV/429/503/504/502) 防误判地区 + 音频断流重试 + 并发校验...');
+  const dir = await makeTempDir('am_err_contract_');
+  const sampleAudio = path.join(dir, 'ok_sample.m4a');
+  await generateFmp4Sample(sampleAudio, 'alac', 3);
+  const sampleAudioBuf = await fs.promises.readFile(sampleAudio);
+
+  // 先验证 assertDecryptedAudioPlayable 并发探测与 signal 中止
+  const playRes = await assertDecryptedAudioPlayable(sampleAudio, 'unit');
+  assert.equal(playRes.mode, 'sampled');
+  assert.ok(playRes.sampled.length >= 2);
+  const abortedCtl = new AbortController();
+  abortedCtl.abort(new Error('abort check'));
+  await assert.rejects(
+    () => assertDecryptedAudioPlayable(sampleAudio, 'unit', { signal: abortedCtl.signal }),
+    (err) => err && (err.name === 'AbortError' || err.code === 'ABORT_ERR')
+  );
+
+  // 验证 fetchCencFmp4 对 aec=HD URL 与含 #EXT-X-STREAM-INF 的 master playlist 直接返回 422 MEDIA_TYPE_MV
+  await assert.rejects(
+    () => fetchCencFmp4('https://mvod.itunes.apple.com/master.m3u8?aec=HD', path.join(dir, 'mv_url.mp4')),
+    (err) => err && err.statusCode === 422 && err.errorCode === 'MEDIA_TYPE_MV'
+  );
+
+  let transientAttempts = 0;
+  let largeMasterWpCalled = false;
+
+  const mockUpstream = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    const p = u.pathname;
+    const base = `http://127.0.0.1:${mockUpstream.address().port}`;
+
+    // /parse/song/<id> 各类错误码与回退触发
+    if (p === '/parse/song/451') {
+      res.writeHead(451, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 1, errorCode: 'REGION_UNAVAILABLE', msg: 'not in TR' }));
+      return;
+    }
+    if (p === '/parse/song/429') {
+      res.writeHead(429, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 1, errorCode: 'UPSTREAM_RATE_LIMITED', msg: 'rate limited' }));
+      return;
+    }
+    if (p === '/parse/song/503') {
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 1, errorCode: 'SESSION_EXPIRED', msg: 'session expired' }));
+      return;
+    }
+    if (p === '/parse/song/504') {
+      res.writeHead(504, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 1, errorCode: 'UPSTREAM_TIMEOUT', msg: 'timed out' }));
+      return;
+    }
+    if (p === '/parse/song/502') {
+      res.writeHead(502, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 1, errorCode: 'UPSTREAM_ERROR', msg: 'upstream bad gateway' }));
+      return;
+    }
+    if (p === '/parse/song/601') {
+      // No variants 触发 /webplayback，但 /webplayback 返回 502：绝不能误判成 451 REGION_UNAVAILABLE！
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 1, msg: 'No variants found in master' }));
+      return;
+    }
+    if (p === '/parse/song/602') {
+      // 422 CLASSIC_M4P_ONLY 触发 /webplayback，/webplayback 返回 451 REGION_UNAVAILABLE
+      res.writeHead(422, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 1, errorCode: 'CLASSIC_M4P_ONLY', msg: 'classic m4p only' }));
+      return;
+    }
+    if (p === '/parse/song/603') {
+      // 422 CLASSIC_M4P_ONLY -> /webplayback 返回带 aec=HD 的 MV URL -> 422 MEDIA_TYPE_MV
+      res.writeHead(422, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 1, errorCode: 'CLASSIC_M4P_ONLY', msg: 'classic m4p only' }));
+      return;
+    }
+    if (p === '/parse/song/604') {
+      // master m3u8 too large -> /webplayback 返回不含 aec= 但文本含 #EXT-X-STREAM-INF 的视频 master -> 422 MEDIA_TYPE_MV
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 1, msg: 'master m3u8 too large (> 67108864 bytes)' }));
+      return;
+    }
+    if (p === '/parse/song/701') {
+      // 正常返回变体，供瞬时断流重试测试使用
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        adamId: '701',
+        masterUrl: 'stream/',
+        variants: [{ codecs: 'alac', group_id: 'audio-alac-48', file_uri: 'flaky.m4a', sample_rate: 48000, bit_depth: 16 }]
+      }));
+      return;
+    }
+
+    // /webplayback 回退 mock
+    if (p === '/webplayback') {
+      const id = u.searchParams.get('adamId');
+      if (id === '601') {
+        res.writeHead(502, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 1, errorCode: 'UPSTREAM_ERROR', msg: 'wrapper webplayback 502' }));
+        return;
+      }
+      if (id === '602') {
+        res.writeHead(451, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 1, errorCode: 'REGION_UNAVAILABLE', msg: 'region unavailable in TR' }));
+        return;
+      }
+      if (id === '603') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 0, data: { m3u8: `${base}/mv/master.m3u8?aec=HD` } }));
+        return;
+      }
+      if (id === '604') {
+        largeMasterWpCalled = true;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 0, data: { m3u8: `${base}/mv/video_master.m3u8` } }));
+        return;
+      }
+    }
+
+    if (p === '/mv/video_master.m3u8') {
+      res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
+      res.end([
+        '#EXTM3U',
+        '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.640028,mp4a.40.2"',
+        '1080p.m3u8'
+      ].join('\n'));
+      return;
+    }
+
+    // 音频流首次中途强断 socket 触发 terminated / ECONNRESET，二次返回完整有效 m4a
+    if (p === '/stream/flaky.m4a') {
+      transientAttempts++;
+      if (transientAttempts === 1) {
+        res.writeHead(200, { 'Content-Type': 'audio/mp4', 'Content-Length': String(sampleAudioBuf.length) });
+        res.write(sampleAudioBuf.subarray(0, Math.min(4096, sampleAudioBuf.length)));
+        setTimeout(() => req.socket?.destroy(), 20).unref?.();
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'audio/mp4', 'Content-Length': String(sampleAudioBuf.length) });
+      res.end(sampleAudioBuf);
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((r) => mockUpstream.listen(0, '127.0.0.1', r));
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const origHook = process.env.HOOK_BASE;
+  const origWrapper = process.env.WRAPPER_BASE;
+  const origTmp = process.env.AM_CLOUD_TMPDIR;
+  const upBase = `http://127.0.0.1:${mockUpstream.address().port}`;
+  const cloudBase = `http://127.0.0.1:${server.address().port}`;
+  process.env.HOOK_BASE = upBase;
+  process.env.WRAPPER_BASE = upBase;
+  process.env.AM_CLOUD_TMPDIR = dir;
+
+  const postTransfer = async (payload) => {
+    const r = await fetch(`${cloudBase}/api/cloud-transfer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const j = await r.json();
+    return { status: r.status, body: j };
+  };
+
+  try {
+    // 451 中英文精确契约
+    const r451Zh = await postTransfer({ adamId: '451', noUpload: true, lang: 'zh' });
+    assert.equal(r451Zh.status, 451);
+    assert.equal(r451Zh.body.errorCode, 'REGION_UNAVAILABLE');
+    assert.equal(r451Zh.body.error, '我们当前土耳其区账号没有这个资源（仅在部分其他地区上架）');
+
+    const r451En = await postTransfer({ adamId: '451', noUpload: true, lang: 'en' });
+    assert.equal(r451En.status, 451);
+    assert.equal(r451En.body.errorCode, 'REGION_UNAVAILABLE');
+    assert.equal(r451En.body.error, 'This item is not available in our Turkey storefront account.');
+
+    // 429 / 503 / 504 / 502 透传
+    const r429 = await postTransfer({ adamId: '429', noUpload: true, lang: 'zh' });
+    assert.equal(r429.status, 429);
+    assert.equal(r429.body.errorCode, 'UPSTREAM_RATE_LIMITED');
+    assert.equal(r429.body.error, 'Apple 接口触发临时限流，请稍后再试');
+
+    const r503 = await postTransfer({ adamId: '503', noUpload: true, lang: 'zh' });
+    assert.equal(r503.status, 503);
+    assert.equal(r503.body.errorCode, 'SESSION_EXPIRED');
+    assert.equal(r503.body.error, '解析账号会话或订阅异常，请联系站长检查');
+
+    const r504 = await postTransfer({ adamId: '504', noUpload: true, lang: 'zh' });
+    assert.equal(r504.status, 504);
+    assert.equal(r504.body.errorCode, 'UPSTREAM_TIMEOUT');
+    assert.equal(r504.body.error, '请求 Apple 或解析服务超时，请稍后重试');
+
+    const r502 = await postTransfer({ adamId: '502', noUpload: true, lang: 'zh' });
+    assert.equal(r502.status, 502);
+    assert.equal(r502.body.errorCode, 'UPSTREAM_ERROR');
+    assert.ok(!/土耳其区|地区/.test(r502.body.error), '502 上游错误绝不能甩锅给地区');
+
+    // No variants -> webplayback 502 必须保留真实 502，绝不误判 451
+    const r601 = await postTransfer({ adamId: '601', noUpload: true, lang: 'zh' });
+    assert.equal(r601.status, 502);
+    assert.equal(r601.body.errorCode, 'UPSTREAM_ERROR');
+    assert.ok(!/土耳其区|地区/.test(r601.body.error), 'No variants 回退 502 绝不能误报地区无资源');
+
+    // 422 CLASSIC_M4P_ONLY -> webplayback 451 保留真实 451
+    const r602 = await postTransfer({ adamId: '602', noUpload: true, lang: 'zh' });
+    assert.equal(r602.status, 451);
+    assert.equal(r602.body.errorCode, 'REGION_UNAVAILABLE');
+
+    // aec=HD URL -> 422 MEDIA_TYPE_MV（中英文）
+    const r603Zh = await postTransfer({ adamId: '603', noUpload: true, lang: 'zh' });
+    assert.equal(r603Zh.status, 422);
+    assert.equal(r603Zh.body.errorCode, 'MEDIA_TYPE_MV');
+    assert.equal(r603Zh.body.error, '该条目是 MV 视频（非音频），请使用 MV 页面或 /mv 单独下载');
+
+    const r603En = await postTransfer({ adamId: '603', noUpload: true, lang: 'en' });
+    assert.equal(r603En.status, 422);
+    assert.equal(r603En.body.errorCode, 'MEDIA_TYPE_MV');
+    assert.equal(r603En.body.error, 'This item is a Music Video; download it via the MV page or /mv.');
+
+    // master m3u8 too large -> webplayback 返回 #EXT-X-STREAM-INF -> 422 MEDIA_TYPE_MV
+    const r604 = await postTransfer({ adamId: '604', noUpload: true, lang: 'zh' });
+    assert.equal(largeMasterWpCalled, true, 'master m3u8 too large 必须触发 webplayback 回退');
+    assert.equal(r604.status, 422);
+    assert.equal(r604.body.errorCode, 'MEDIA_TYPE_MV');
+    assert.ok(!/EXT-X-MAP/.test(r604.body.error), '混入 MV 视频流必须识别为 MEDIA_TYPE_MV，绝不报缺少 EXT-X-MAP');
+
+    // 音频流瞬时断流自动重试 1 次成功
+    const r701 = await postTransfer({
+      adamId: '701',
+      noUpload: true,
+      lang: 'zh',
+      meta: { title: 'Flaky Track', artist: 'Retry Tester', album: 'Unit' }
+    });
+    assert.equal(r701.status, 200, `瞬时断流重试后应返回 200，实际: ${JSON.stringify(r701)}`);
+    assert.equal(r701.body.status, 'ok');
+    assert.equal(transientAttempts, 2, '音频流瞬时断流后必须自动重试 1 次');
+    assert.ok(r701.body.data?.audioFilePath && fs.existsSync(r701.body.data.audioFilePath));
+
+    // createServiceError 结构化检查
+    const se = createServiceError('dec fail', { statusCode: 500, errorCode: 'DECRYPT_ERROR' });
+    assert.equal(se.statusCode, 500);
+    assert.equal(se.errorCode, 'DECRYPT_ERROR');
+  } finally {
+    if (origHook === undefined) delete process.env.HOOK_BASE;
+    else process.env.HOOK_BASE = origHook;
+    if (origWrapper === undefined) delete process.env.WRAPPER_BASE;
+    else process.env.WRAPPER_BASE = origWrapper;
+    if (origTmp === undefined) delete process.env.AM_CLOUD_TMPDIR;
+    else process.env.AM_CLOUD_TMPDIR = origTmp;
+    server.closeAllConnections?.();
+    mockUpstream.closeAllConnections?.();
+    await new Promise((r) => server.close(r));
+    await new Promise((r) => mockUpstream.close(r));
+    await fs.promises.rm(dir, { recursive: true, force: true });
+  }
+  console.log('✔ 统一错误码契约、防地区误判、MV 混入识别与瞬时断流重试全通过');
+}
+
 async function main() {
   console.log('=== am-cloud 流式与低内存优化全量测试 ===\n');
   await testByteBoundedLruCache();
@@ -711,6 +1065,9 @@ async function main() {
   await testSingleFileEarly413AndResponseCap();
   await testCencFmp4StreamingRange();
   await testStreamingMp4AgainstLegacyAndAtmos();
+  await testDiskGuardAndCleanableTmpPrefixes();
+  await testGofileBlacklistRotationAndAbortSignal();
+  await testStructuredErrorsAndTransientAudioRetry();
   console.log('\n🎉 am-cloud 全部流式与内存/磁盘优化测试通过！');
 }
 

@@ -215,6 +215,8 @@ pub type SegmentKey = (Arc<str>, usize);
 
 /// `--hook` 代理同时处理的请求上限（含流式响应）
 pub const HOOK_MAX_CONCURRENCY: usize = 32;
+/// 后台分片预读（readahead）的并发上限，防止海量 Range 请求拉爆 CDN 拉流并发
+pub const READAHEAD_MAX_CONCURRENCY: usize = 8;
 
 #[derive(Clone)]
 pub struct Config {
@@ -262,6 +264,8 @@ pub struct AppState {
     pub gofile_upload_semaphore: Arc<tokio::sync::Semaphore>,
     /// `--hook` 代理的全局并发上限：流式响应期间一直持有许可，避免无上限拉取 CDN
     pub hook_semaphore: Arc<tokio::sync::Semaphore>,
+    /// 后台分片预读并发上限：拿不到许可直接跳过预读，防止后台任务无限膨胀
+    pub readahead_semaphore: Arc<tokio::sync::Semaphore>,
     /// wrapper-lite 客户端（限速、限并发、鉴权）
     pub wrapper: crate::wrapper::Wrapper,
     /// fileuri -> 轨道。OnceCell 让并发请求同一轨道时只拉取/解析一次 m3u8。
@@ -371,6 +375,7 @@ impl AppState {
             gofile_client,
             gofile_upload_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
             hook_semaphore: Arc::new(tokio::sync::Semaphore::new(HOOK_MAX_CONCURRENCY)),
+            readahead_semaphore: Arc::new(tokio::sync::Semaphore::new(READAHEAD_MAX_CONCURRENCY)),
             wrapper,
             tracks: Mutex::default(),
             segments: SegmentCache::new(cache_mb.max(16) * 1024 * 1024),

@@ -145,7 +145,11 @@ impl Amp {
         }
         let mut retried = false;
         loop {
-            let token = self.token.get(&self.client).await.map_err(|e| format!("developer token unavailable: {e}"))?;
+            let token = match self.token.get(&self.client, &self.cooldown).await {
+                Ok(token) => token,
+                Err(TokenError::RateLimited(wait)) => return Ok(Upstream::rate_limited(wait)),
+                Err(TokenError::Failed(e)) => return Err(format!("developer token unavailable: {e}")),
+            };
             self.last_request_ms.store(self.epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
             let started = Instant::now();
             let response = self
@@ -342,11 +346,17 @@ impl Cooldown {
         self.strike_with_min(host, now, jitter, None)
     }
 
-    /// 记一次 429，返回冷却时间；若上游提供了合法的 `min_wait` 且大于退避值，则向上取其值（封顶 [`COOLDOWN_MAX`]）
+    /// 记一次 429，返回冷却时间；若上游提供了合法的 `min_wait` 且大于当前退避或剩余冷却，则向上取其最大值（封顶 [`COOLDOWN_MAX`]）
     fn strike_with_min(&self, host: &str, now: Instant, jitter: f64, min_wait: Option<Duration>) -> Duration {
         let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
         let entry = hosts.entry(host.to_owned()).or_insert(HostCooldown { until: now, strikes: 0 });
         if entry.until > now {
+            if let Some(min) = min_wait {
+                let candidate = now + min.min(COOLDOWN_MAX);
+                if candidate > entry.until {
+                    entry.until = candidate;
+                }
+            }
             return entry.until - now;
         }
         entry.strikes = (entry.strikes + 1).min(16);
@@ -374,6 +384,20 @@ struct Token {
     fetched_at: Instant,
 }
 
+enum TokenError {
+    RateLimited(Duration),
+    Failed(String),
+}
+
+impl std::fmt::Display for TokenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TokenError::RateLimited(wait) => write!(f, "rate limited; retry in {} s", retry_after_secs(*wait)),
+            TokenError::Failed(msg) => f.write_str(msg),
+        }
+    }
+}
+
 /// 缓存的 developer token。抓取过程持有锁，并发请求只会抓取一次；后台刷新期间请求继续使用旧 token。
 #[derive(Default)]
 struct DeveloperToken {
@@ -383,7 +407,7 @@ struct DeveloperToken {
 
 impl DeveloperToken {
     /// 已有 token 时直接返回（即使到了刷新时间，刷新由后台完成，过期则由 401 触发重新获取）
-    async fn get(&self, client: &Client) -> Result<Arc<str>, String> {
+    async fn get(&self, client: &Client, cooldown: &Cooldown) -> Result<Arc<str>, TokenError> {
         if let Some(token) = self.cached() {
             return Ok(token);
         }
@@ -391,7 +415,7 @@ impl DeveloperToken {
         if let Some(token) = self.cached() {
             return Ok(token);
         }
-        self.fetch(client).await
+        self.fetch_from(client, cooldown, WEB_ORIGIN).await
     }
 
     fn cached(&self) -> Option<Arc<str>> {
@@ -402,18 +426,22 @@ impl DeveloperToken {
         self.current.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_none_or(|t| Instant::now() >= t.refresh_at)
     }
 
-    /// 后台刷新；其他请求在此期间继续使用旧 token
-    async fn refresh(&self, client: &Client) -> Result<(), String> {
+    /// 后台刷新；其他请求在此期间继续使用旧 token（受 `cooldown` 保护，避免 429 冷却期内继续打 music.apple.com）
+    async fn refresh(&self, client: &Client, cooldown: &Cooldown) -> Result<(), TokenError> {
+        self.refresh_from(client, cooldown, WEB_ORIGIN).await
+    }
+
+    async fn refresh_from(&self, client: &Client, cooldown: &Cooldown, web_origin: &str) -> Result<(), TokenError> {
         let _fetching = self.fetching.lock().await;
         if self.needs_refresh() {
-            self.fetch(client).await?;
+            self.fetch_from(client, cooldown, web_origin).await?;
         }
         Ok(())
     }
 
     /// 调用方需持有 `fetching`
-    async fn fetch(&self, client: &Client) -> Result<Arc<str>, String> {
-        let value: Arc<str> = fetch_developer_token(client).await?.into();
+    async fn fetch_from(&self, client: &Client, cooldown: &Cooldown, web_origin: &str) -> Result<Arc<str>, TokenError> {
+        let value: Arc<str> = fetch_developer_token_from(client, cooldown, web_origin).await?.into();
         let now_unix = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let refresh_in = refresh_delay(&value, now_unix);
         info!(refresh_in = %format!("{} min", refresh_in.as_secs() / 60), "Fetched Apple Music web developer token");
@@ -454,25 +482,42 @@ fn token_expiry(token: &str) -> Option<u64> {
     serde_json::from_slice::<serde_json::Value>(&bytes).ok()?.get("exp")?.as_u64()
 }
 
-/// 从 music.apple.com 页面找到主脚本 `index~<hash>.js`，取出其中内嵌的 JWT
-async fn fetch_developer_token(client: &Client) -> Result<String, String> {
-    let page = fetch_text(client, &format!("{WEB_ORIGIN}/us/browse")).await?;
-    let script = extract_script_path(&page).ok_or("main script not found on music.apple.com")?;
-    let js = fetch_text(client, &format!("{WEB_ORIGIN}{script}")).await?;
-    extract_token(&js).map(str::to_owned).ok_or_else(|| "developer token not found in music.apple.com script".into())
+/// 从 music.apple.com 页面找到主脚本 `index~<hash>.js`，取出其中内嵌的 JWT；受 `Cooldown` 保护防 429 轰炸
+async fn fetch_developer_token_from(client: &Client, cooldown: &Cooldown, web_origin: &str) -> Result<String, TokenError> {
+    let page = fetch_text(client, cooldown, &format!("{web_origin}/us/browse")).await?;
+    let script = extract_script_path(&page)
+        .ok_or_else(|| TokenError::Failed("main script not found on music.apple.com".into()))?;
+    let js = fetch_text(client, cooldown, &format!("{web_origin}{script}")).await?;
+    extract_token(&js)
+        .map(str::to_owned)
+        .ok_or_else(|| TokenError::Failed("developer token not found in music.apple.com script".into()))
 }
 
-async fn fetch_text(client: &Client, url: &str) -> Result<String, String> {
-    client
+async fn fetch_text(client: &Client, cooldown: &Cooldown, url: &str) -> Result<String, TokenError> {
+    let host = host_of(url);
+    if let Some(wait) = cooldown.remaining(&host, Instant::now()) {
+        return Err(TokenError::RateLimited(wait));
+    }
+    let response = client
         .get(url)
         .timeout(Duration::from_secs(20))
         .send()
         .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|e| format!("request to {url} failed: {e}"))?
+        .map_err(|e| TokenError::Failed(format!("request to {url} failed: {e}")))?;
+    let status = response.status();
+    if status.as_u16() == 429 {
+        let upstream_retry_after = parse_retry_after(response.headers());
+        let wait = cooldown.strike_with_min(&host, Instant::now(), jitter(), upstream_retry_after);
+        warn!(host, cooldown = ?wait, "Apple returned HTTP 429 during developer token fetch, pausing requests to this host");
+        return Err(TokenError::RateLimited(wait));
+    }
+    cooldown.clear(&host, Instant::now());
+    response
+        .error_for_status()
+        .map_err(|e| TokenError::Failed(format!("request to {url} failed: {e}")))?
         .text()
         .await
-        .map_err(|e| format!("failed to read {url}: {e}"))
+        .map_err(|e| TokenError::Failed(format!("failed to read {url}: {e}")))
 }
 
 fn extract_script_path(html: &str) -> Option<&str> {
@@ -504,7 +549,7 @@ pub async fn run_warmer(amp: Arc<Amp>, keepalive: Duration) {
     loop {
         ticker.tick().await;
         if amp.token.needs_refresh() {
-            match amp.token.refresh(&amp.client).await {
+            match amp.token.refresh(&amp.client, &amp.cooldown).await {
                 Ok(()) => refresh_failing = false,
                 // 持续失败（如断网）时只在第一次告警，之后每个周期静默重试
                 Err(e) if !refresh_failing => {
@@ -749,9 +794,43 @@ mod tests {
         // 若上游给出更大的 Retry-After 则尊重下限，仍受 COOLDOWN_MAX 封顶
         let cd2 = Cooldown::default();
         assert_eq!(cd2.strike_with_min("c", t0, 0.0, Some(s(120))), s(120));
+        // 冷却期内后续在途 429 带更大的 Retry-After 时取 max 顺延冷却期，带更小值时不缩短
+        assert_eq!(cd2.strike_with_min("c", t0 + s(10), 0.0, Some(s(30))), s(110));
+        assert_eq!(cd2.strike_with_min("c", t0 + s(10), 0.0, Some(s(240))), s(240));
+        assert_eq!(cd2.remaining("c", t0 + s(10)), Some(s(240)));
+        assert_eq!(cd2.strike_with_min("c", t0 + s(10), 0.0, Some(s(9999))), COOLDOWN_MAX);
         assert_eq!(cd2.strike_with_min("d", t0, 0.0, Some(s(9999))), COOLDOWN_MAX);
         let j = jitter();
         assert!((0.0..1.0).contains(&j));
+    }
+
+    /// developer token 刷新遇到 429 时进入 Cooldown，冷却期内后续刷新不请求上游
+    #[tokio::test]
+    async fn token_refresh_respects_cooldown() {
+        use std::sync::atomic::AtomicUsize;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let app = axum::Router::new().fallback(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async {
+                Response::builder()
+                    .status(429)
+                    .header("retry-after", "120")
+                    .body(Body::from("too many requests"))
+                    .unwrap()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let amp = Amp::new(0);
+        let err1 = amp.token.refresh_from(&amp.client, &amp.cooldown, &origin).await.unwrap_err();
+        assert!(matches!(err1, TokenError::RateLimited(w) if w >= Duration::from_secs(119)));
+        let err2 = amp.token.refresh_from(&amp.client, &amp.cooldown, &origin).await.unwrap_err();
+        assert!(matches!(err2, TokenError::RateLimited(_)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "second token refresh during cooldown must not hit upstream");
+        server.abort();
     }
 
     /// 上游 429 → 本地 429 + Retry-After，冷却期内的请求不到达上游（含 loopback），但缓存命中仍返回 200

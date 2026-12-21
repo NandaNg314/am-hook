@@ -139,3 +139,90 @@ async fn parses_mv_master_with_fixed_user_agent() {
     app.abort();
     upstream.abort();
 }
+
+#[tokio::test]
+async fn mv_routes_passthrough_451_429_503_504_and_region_message() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mock = Router::new().route(
+        "/webplayback",
+        get(
+            |axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                match query.get("adamId").map(String::as_str).unwrap_or("") {
+                    "451" => (
+                        StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+                        HeaderMap::new(),
+                        Json(json!({"code": 1, "errorCode": "REGION_UNAVAILABLE", "region": "tr", "msg": "region unavailable"})),
+                    ),
+                    "429" => {
+                        let mut h = HeaderMap::new();
+                        h.insert(axum::http::header::RETRY_AFTER, "8".parse().unwrap());
+                        (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            h,
+                            Json(json!({"code": 1, "errorCode": "UPSTREAM_RATE_LIMITED", "msg": "rate limited"})),
+                        )
+                    }
+                    "503" => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        HeaderMap::new(),
+                        Json(json!({"code": 1, "errorCode": "SESSION_EXPIRED", "msg": "session expired"})),
+                    ),
+                    "504" => (
+                        StatusCode::GATEWAY_TIMEOUT,
+                        HeaderMap::new(),
+                        Json(json!({"code": 1, "errorCode": "UPSTREAM_TIMEOUT", "msg": "upstream timed out"})),
+                    ),
+                    _ => (
+                        StatusCode::BAD_GATEWAY,
+                        HeaderMap::new(),
+                        Json(json!({"code": 1, "msg": "other upstream error"})),
+                    ),
+                }
+            },
+        ),
+    );
+    let upstream = tokio::spawn(async move {
+        axum::serve(listener, mock).await.unwrap();
+    });
+
+    let state = Arc::new(AppState::new(format!("http://{addr}"), 60, 1));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_addr = listener.local_addr().unwrap();
+    let app = tokio::spawn(async move {
+        axum::serve(listener, am_hook::router(state)).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+
+    for prefix in ["/mv/webplayback", "/parse/mv"] {
+        let resp = client.get(format!("http://{app_addr}{prefix}/451")).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
+        assert_eq!(resp.headers()["cache-control"], "no-store");
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["errorCode"], "REGION_UNAVAILABLE");
+        assert_eq!(body["region"], "tr");
+        assert!(body["msg"].as_str().unwrap_or("").contains("土耳其区"));
+
+        let resp = client.get(format!("http://{app_addr}{prefix}/429")).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(resp.headers()["retry-after"], "8");
+        assert_eq!(resp.json::<serde_json::Value>().await.unwrap()["errorCode"], "UPSTREAM_RATE_LIMITED");
+
+        let resp = client.get(format!("http://{app_addr}{prefix}/503")).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.json::<serde_json::Value>().await.unwrap()["errorCode"], "SESSION_EXPIRED");
+
+        let resp = client.get(format!("http://{app_addr}{prefix}/504")).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(resp.json::<serde_json::Value>().await.unwrap()["errorCode"], "UPSTREAM_TIMEOUT");
+
+        let resp = client.get(format!("http://{app_addr}{prefix}/502")).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["errorCode"], "UPSTREAM_ERROR");
+        assert_eq!(body["msg"], "other upstream error");
+    }
+
+    app.abort();
+    upstream.abort();
+}

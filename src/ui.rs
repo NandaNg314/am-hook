@@ -100,7 +100,13 @@ pub async fn mv_asset_handler(
     static_response(&headers, mime, body)
 }
 
-/// Relay the original wrapper-lite webplayback response.
+/// 账号默认地区（仅上游未返回 region 时兜底）
+const DEFAULT_REGION: &str = "tr";
+const REGION_UNAVAILABLE_SONG_MSG: &str = "我们当前土耳其区账号没有这个资源（仅在部分其他地区上架）";
+const REGION_UNAVAILABLE_MV_MSG: &str = "我们当前土耳其区账号没有这个 MV（仅在部分其他地区上架）";
+const CLASSIC_M4P_MSG: &str = "Single-file M4P/M4A asset; use webplayback fallback";
+
+/// Relay the original wrapper-lite webplayback response with normalized upstream error mapping.
 pub async fn mv_webplayback_handler(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -108,7 +114,7 @@ pub async fn mv_webplayback_handler(
     if id.is_empty() || id.len() > 20 || !id.bytes().all(|b| b.is_ascii_digit()) {
         return bad_request("Invalid adamId");
     }
-    mv_forward(&state, state.wrapper.get("/webplayback").query(&[("adamId", id)])).await
+    mv_forward_webplayback(&state, state.wrapper.get("/webplayback").query(&[("adamId", id)])).await
 }
 
 /// Fetch the MV master on the server so its User-Agent is not controlled by the browser.
@@ -125,24 +131,23 @@ pub async fn mv_master_handler(
         Err(_) => None,
     };
     let Some(payload) = payload else {
-        return gateway_error("Invalid wrapper-lite response");
+        return with_no_store(gateway_error("Invalid wrapper-lite response"));
     };
     if payload.get("code").and_then(serde_json::Value::as_i64) != Some(0) {
-        let msg = payload.get("msg").and_then(serde_json::Value::as_str).unwrap_or("wrapper-lite returned an error").to_owned();
-        return log::note(json_response(StatusCode::BAD_GATEWAY, payload), msg);
+        return with_no_store(classify_wrapper_error(StatusCode::OK, Some(&payload), &[], None, true));
     }
     let Some(master_url) = payload.pointer("/data/m3u8").and_then(serde_json::Value::as_str).filter(|url| !url.is_empty()) else {
-        return gateway_error("Missing MV master URL");
+        return with_no_store(gateway_error("Missing MV master URL"));
     };
     let Ok(parsed_url) = reqwest::Url::parse(master_url) else {
-        return gateway_error("Invalid MV master URL");
+        return with_no_store(gateway_error("Invalid MV master URL"));
     };
     let client = if crate::state::is_apple_https(&parsed_url) {
         &state.apple_client
     } else if same_origin_as_wrapper(&parsed_url, &state.config.wrapper_url) {
         &state.http_client
     } else {
-        return log::note(gateway_error("Invalid MV master URL"), "MV master URL outside apple.com".to_string());
+        return with_no_store(log::note(gateway_error("Invalid MV master URL"), "MV master URL outside apple.com".to_string()));
     };
     fetch_mv_master(client, master_url).await
 }
@@ -154,33 +159,42 @@ fn same_origin_as_wrapper(url: &reqwest::Url, wrapper_url: &str) -> bool {
 }
 
 async fn fetch_mv_master(client: &reqwest::Client, master_url: &str) -> Response<Body> {
-    let response = client.get(master_url)
+    let response = client
+        .get(master_url)
         .header(axum::http::header::USER_AGENT, "AM")
         .timeout(std::time::Duration::from_secs(15))
-        .send().await.and_then(reqwest::Response::error_for_status);
+        .send()
+        .await;
     let response = match response {
         // 重定向策略遇到非 apple.com 目标会停下并原样返回 3xx，按失败处理
         Ok(response) if response.status().is_redirection() => {
-            let response = gateway_error("Failed to fetch MV master playlist");
+            let response = with_no_store(gateway_error("Failed to fetch MV master playlist"));
             return log::note(response, "MV master redirected outside apple.com".to_string());
+        }
+        Ok(response) if response.status() == StatusCode::TOO_MANY_REQUESTS => {
+            let retry_after = response.headers().get(axum::http::header::RETRY_AFTER).cloned();
+            return with_no_store(rate_limited("Apple CDN rate limited MV master playlist (HTTP 429)", retry_after));
+        }
+        Ok(response) if !response.status().is_success() => {
+            return with_no_store(upstream_failure(
+                "Failed to fetch MV master playlist",
+                format!("HTTP {}", response.status().as_u16()),
+            ));
         }
         Ok(response) => response,
         Err(error) => {
-            let response = gateway_error("Failed to fetch MV master playlist");
-            return log::note(response, format!("Failed to fetch MV master playlist: {error}"));
+            return with_no_store(upstream_error("Failed to fetch MV master playlist", error));
         }
     };
     // Resolve relative track URLs against the final CDN URL after any redirects.
     let master_url = response.url().to_string();
     let master_body = match read_text_limited(response, "MV master playlist").await {
         Ok(body) => body,
-        Err(_) => return gateway_error("Failed to read MV master playlist"),
+        Err(err) => return with_no_store(upstream_failure("Failed to read MV master playlist", err)),
     };
-    let mut response = json_response(StatusCode::OK, json!({
+    with_no_store(json_response(StatusCode::OK, json!({
         "code": 0, "data": { "masterUrl": master_url, "masterBody": master_body }
-    }));
-    response.headers_mut().insert(axum::http::header::CACHE_CONTROL, "no-store".parse().unwrap());
-    response
+    })))
 }
 
 #[derive(Deserialize, serde::Serialize)]
@@ -208,22 +222,92 @@ pub async fn mv_license_handler(
     {
         return bad_request("Invalid PlayReady license request");
     }
-    mv_forward(&state, state.wrapper.post("/license").json(&body)).await
+    mv_forward_license(&state, state.wrapper.post("/license").json(&body)).await
 }
 
-async fn mv_forward(state: &AppState, request: reqwest::RequestBuilder) -> Response<Body> {
-    match state.wrapper.send(request.timeout(std::time::Duration::from_secs(15))).await {
-        Ok(reply) => with_retry_after(
-            Response::builder()
-                .status(reply.status)
-                .header(CONTENT_TYPE, "application/json")
-                .header(axum::http::header::CACHE_CONTROL, "no-store")
-                .body(Body::from(reply.body))
-                .unwrap_or_else(|error| internal_error(&format!("failed to build response: {error}"))),
+/// 转发 `/webplayback`：规范化透传上游 `451`/`429`/`503`/`504`/`502` 与 `errorCode`/`region`
+async fn mv_forward_webplayback(state: &AppState, request: reqwest::RequestBuilder) -> Response<Body> {
+    let reply = match state.wrapper.send(request.timeout(std::time::Duration::from_secs(15))).await {
+        Ok(reply) => reply,
+        Err(error) => return with_no_store(upstream_error("wrapper-lite request failed", error)),
+    };
+    let parsed = reply.json::<serde_json::Value>().ok();
+    if !reply.status.is_success() {
+        return with_no_store(classify_wrapper_error(
+            reply.status,
+            parsed.as_ref(),
+            &reply.body,
             reply.retry_after,
-        ),
-        Err(error) => log::note(gateway_error("wrapper-lite request failed"), format!("wrapper-lite request failed: {error}")),
+            true,
+        ));
     }
+    if let Some(payload) = parsed.as_ref() {
+        if payload.get("code").and_then(serde_json::Value::as_i64) != Some(0) {
+            return with_no_store(classify_wrapper_error(
+                reply.status,
+                Some(payload),
+                &reply.body,
+                reply.retry_after,
+                true,
+            ));
+        }
+    }
+    with_retry_after(
+        Response::builder()
+            .status(reply.status)
+            .header(CONTENT_TYPE, "application/json")
+            .header(axum::http::header::CACHE_CONTROL, "no-store")
+            .body(Body::from(reply.body))
+            .unwrap_or_else(|error| internal_error(&format!("failed to build response: {error}"))),
+        reply.retry_after,
+    )
+}
+
+/// 转发 `/license`：对标准化上游错误（451/429/503/504/502 或结构化 errorCode）按统一契约规范化，
+/// 其余状态（如 200 OK 或 403 license denied）原样透传
+async fn mv_forward_license(state: &AppState, request: reqwest::RequestBuilder) -> Response<Body> {
+    let reply = match state.wrapper.send(request.timeout(std::time::Duration::from_secs(15))).await {
+        Ok(reply) => reply,
+        Err(error) => return with_no_store(upstream_error("wrapper-lite request failed", error)),
+    };
+    let parsed = reply.json::<serde_json::Value>().ok();
+    let has_structured_error = parsed
+        .as_ref()
+        .and_then(|v| v.get("errorCode"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|code| {
+            matches!(
+                code.trim(),
+                "REGION_UNAVAILABLE" | "UPSTREAM_RATE_LIMITED" | "SESSION_EXPIRED" | "UPSTREAM_TIMEOUT" | "UPSTREAM_ERROR"
+            )
+        });
+    if has_structured_error
+        || matches!(
+            reply.status,
+            StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
+                | StatusCode::TOO_MANY_REQUESTS
+                | StatusCode::SERVICE_UNAVAILABLE
+                | StatusCode::GATEWAY_TIMEOUT
+                | StatusCode::BAD_GATEWAY
+        )
+    {
+        return with_no_store(classify_wrapper_error(
+            reply.status,
+            parsed.as_ref(),
+            &reply.body,
+            reply.retry_after,
+            true,
+        ));
+    }
+    with_retry_after(
+        Response::builder()
+            .status(reply.status)
+            .header(CONTENT_TYPE, "application/json")
+            .header(axum::http::header::CACHE_CONTROL, "no-store")
+            .body(Body::from(reply.body))
+            .unwrap_or_else(|error| internal_error(&format!("failed to build response: {error}"))),
+        reply.retry_after,
+    )
 }
 
 pub async fn css_handler(headers: HeaderMap) -> Response<Body> {
@@ -434,34 +518,22 @@ pub async fn master_handler(
         .get("/m3u8")
         .query(&[("adamId", adam_id.as_str())])
         .timeout(std::time::Duration::from_secs(15));
-    let reply = state.wrapper.send(request).await;
-    let reply = match reply {
+    let reply = match state.wrapper.send(request).await {
         Ok(reply) => reply,
         Err(error) => return upstream_error("failed to fetch master m3u8 from wrapper-lite", error),
     };
 
-    // 限流原样转给调用方（429 + Retry-After），避免被当作 500 掩盖限流信号
-    if reply.status == StatusCode::TOO_MANY_REQUESTS {
-        let response = json_response(StatusCode::TOO_MANY_REQUESTS, json!({ "code": 1, "msg": "wrapper-lite rate limited (HTTP 429)" }));
-        return log::note(with_retry_after(response, reply.retry_after), "wrapper-lite HTTP 429");
+    let parsed_payload = reply.json::<serde_json::Value>().ok();
+    if !reply.status.is_success() {
+        return classify_wrapper_error(reply.status, parsed_payload.as_ref(), &reply.body, reply.retry_after, false);
     }
 
-    let payload = match reply.json::<serde_json::Value>() {
-        Ok(value) => value,
-        Err(error) => return upstream_error("invalid response from wrapper-lite", error),
+    let Some(payload) = parsed_payload else {
+        return upstream_failure("invalid response from wrapper-lite", "non-JSON response body");
     };
 
     if payload.get("code").and_then(serde_json::Value::as_i64) != Some(0) {
-        let msg = payload
-            .get("msg")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("wrapper-lite returned an error");
-        let friendly_msg = if msg == "failed to get m3u8" {
-            "当前歌曲在解析账号所属地区无资源或未上架（可能为日区/美区等特定区域独占版权）"
-        } else {
-            msg
-        };
-        return internal_error(friendly_msg);
+        return classify_wrapper_error(reply.status, Some(&payload), &reply.body, reply.retry_after, false);
     }
 
     let master_url = payload
@@ -469,31 +541,65 @@ pub async fn master_handler(
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
     let Ok(parsed_url) = reqwest::Url::parse(master_url) else {
-        return upstream_error("invalid master m3u8 URL from wrapper-lite", "invalid URL");
+        return upstream_failure("invalid master m3u8 URL from wrapper-lite", "invalid URL");
     };
+
+    // 防线 1：明显是单文件音频/视频直链（.m4a/.m4p/.mp4/.movpkg/.aac）时 0 流量秒拒，直接返回 422 触发 webplayback 回退
+    if is_single_file_media_url(&parsed_url) {
+        return classic_m4p_only(master_url, CLASSIC_M4P_MSG, "media file extension");
+    }
+
     let client = if crate::state::is_apple_https(&parsed_url) {
         &state.apple_client
     } else if same_origin_as_wrapper(&parsed_url, &state.config.wrapper_url) {
         &state.http_client
     } else {
-        return upstream_error("rejected non-Apple master m3u8 URL", master_url);
+        return upstream_failure("rejected non-Apple master m3u8 URL", master_url);
     };
     let master_response = client.get(master_url).timeout(std::time::Duration::from_secs(15)).send().await;
     let master_response = match master_response {
         Ok(response) if response.status().is_redirection() => {
-            return upstream_error("master m3u8 redirected outside apple.com", master_url);
+            return upstream_failure("master m3u8 redirected outside apple.com", master_url);
+        }
+        Ok(response) if response.status() == StatusCode::TOO_MANY_REQUESTS => {
+            let retry_after = response.headers().get(axum::http::header::RETRY_AFTER).cloned();
+            return rate_limited("Apple CDN rate limited master m3u8 (HTTP 429)", retry_after);
+        }
+        Ok(response) if !response.status().is_success() => {
+            return upstream_failure(
+                "failed to fetch master m3u8 from Apple",
+                format!("HTTP {}", response.status().as_u16()),
+            );
         }
         Ok(response) => response,
         Err(error) => return upstream_error("failed to fetch master m3u8 from Apple", error),
     };
-    let master_body = match read_text_limited(master_response, "master m3u8").await {
+
+    // 防线 2：Content-Type 为二进制音频/视频/octet-stream 时不读 body，立即返回 422 CLASSIC_M4P_ONLY
+    if is_binary_media_content_type(master_response.headers()) {
+        return classic_m4p_only(master_url, CLASSIC_M4P_MSG, "binary content-type");
+    }
+
+    // 防线 3：流式读取首 chunk 校验 `#EXTM3U` 魔数，二进制 MP4 等非播放列表流立即中断下载并返回 422
+    let master_body = match read_m3u8_limited(master_response, "master m3u8").await {
         Ok(text) => text,
-        Err(error) => return upstream_error("failed to read master m3u8", error),
+        Err(ReadM3u8Error::NotPlaylist(reason)) => {
+            return classic_m4p_only(master_url, CLASSIC_M4P_MSG, &reason);
+        }
+        Err(ReadM3u8Error::TooLarge(error)) => return upstream_failure("failed to read master m3u8", error),
+        Err(ReadM3u8Error::Transport(error)) => return upstream_error("failed to read master m3u8", error),
     };
 
+    // 防线 4：确为 `#EXTM3U` 但无 HLS 变体时同样返回 422 CLASSIC_M4P_ONLY，并在 msg 中保留 `No variants` 兼容旧调用方
     let variants = match parse_master_variants(&master_body) {
         Ok(variants) => variants,
-        Err(error) => return internal_error(&error),
+        Err(error) => {
+            if error.contains("No variants") {
+                let compat_msg = format!("{error}; {CLASSIC_M4P_MSG}");
+                return classic_m4p_only(master_url, &compat_msg, "no HLS variants");
+            }
+            return upstream_failure("failed to parse master m3u8", error);
+        }
     };
 
     let mut codecs: Vec<&str> = variants.iter().filter_map(|v| v.codecs.as_deref()).collect();
@@ -551,7 +657,159 @@ fn internal_error(message: &str) -> Response<Body> {
 }
 
 fn gateway_error(message: &str) -> Response<Body> {
-    log::note(json_response(StatusCode::BAD_GATEWAY, json!({ "code": 1, "msg": message })), message)
+    log::note(
+        json_response(
+            StatusCode::BAD_GATEWAY,
+            json!({ "code": 1, "errorCode": "UPSTREAM_ERROR", "msg": message }),
+        ),
+        message,
+    )
+}
+
+fn region_unavailable(region: Option<&str>, is_mv: bool) -> Response<Body> {
+    let region = region.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(DEFAULT_REGION);
+    let msg = if is_mv { REGION_UNAVAILABLE_MV_MSG } else { REGION_UNAVAILABLE_SONG_MSG };
+    log::note(
+        json_response(
+            StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+            json!({
+                "code": 1,
+                "errorCode": "REGION_UNAVAILABLE",
+                "region": region,
+                "msg": msg,
+            }),
+        ),
+        format!("region unavailable ({region})"),
+    )
+}
+
+fn classic_m4p_only(classic_url: &str, msg: &str, reason: &str) -> Response<Body> {
+    let mut body = json!({
+        "code": 1,
+        "errorCode": "CLASSIC_M4P_ONLY",
+        "msg": msg,
+    });
+    if !classic_url.is_empty() {
+        body["classicUrl"] = json!(classic_url);
+    }
+    log::note_info(
+        json_response(StatusCode::UNPROCESSABLE_ENTITY, body),
+        format!("classic M4P/M4A ({reason})"),
+    )
+}
+
+fn rate_limited(message: &str, retry_after: Option<axum::http::HeaderValue>) -> Response<Body> {
+    let response = json_response(
+        StatusCode::TOO_MANY_REQUESTS,
+        json!({
+            "code": 1,
+            "errorCode": "UPSTREAM_RATE_LIMITED",
+            "msg": message,
+        }),
+    );
+    log::note(with_retry_after(response, retry_after), format!("upstream HTTP 429: {message}"))
+}
+
+fn session_expired(message: &str) -> Response<Body> {
+    log::note(
+        json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({
+                "code": 1,
+                "errorCode": "SESSION_EXPIRED",
+                "msg": message,
+            }),
+        ),
+        format!("session expired: {message}"),
+    )
+}
+
+fn upstream_timeout(message: &str, detail: impl std::fmt::Display) -> Response<Body> {
+    log::note(
+        json_response(
+            StatusCode::GATEWAY_TIMEOUT,
+            json!({
+                "code": 1,
+                "errorCode": "UPSTREAM_TIMEOUT",
+                "msg": message,
+            }),
+        ),
+        format!("{message}: {detail}"),
+    )
+}
+
+/// 统一分类上游（wrapper-lite / Hiro）错误，严格遵守跨端错误契约，绝不把模糊错误甩锅给地区
+fn classify_wrapper_error(
+    status: StatusCode,
+    payload: Option<&serde_json::Value>,
+    raw_body: &[u8],
+    retry_after: Option<axum::http::HeaderValue>,
+    is_mv: bool,
+) -> Response<Body> {
+    let error_code = payload
+        .and_then(|v| v.get("errorCode"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let region = payload
+        .and_then(|v| v.get("region").or_else(|| v.pointer("/data/region")))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let upstream_msg = payload
+        .and_then(|v| v.get("msg"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            if status.is_success() {
+                None
+            } else {
+                let raw = String::from_utf8_lossy(raw_body);
+                let trimmed = raw.trim();
+                (!trimmed.is_empty()).then(|| trimmed.chars().take(256).collect())
+            }
+        });
+
+    if status == StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS || error_code == Some("REGION_UNAVAILABLE") {
+        return region_unavailable(region, is_mv);
+    }
+    if status == StatusCode::UNPROCESSABLE_ENTITY || error_code == Some("CLASSIC_M4P_ONLY") {
+        let classic_url = payload
+            .and_then(|v| v.get("classicUrl").or_else(|| v.pointer("/data/m3u8")))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        return classic_m4p_only(classic_url, upstream_msg.as_deref().unwrap_or(CLASSIC_M4P_MSG), "upstream 422");
+    }
+    if status == StatusCode::TOO_MANY_REQUESTS || error_code == Some("UPSTREAM_RATE_LIMITED") {
+        let msg = upstream_msg.as_deref().unwrap_or("wrapper-lite rate limited (HTTP 429)");
+        return rate_limited(msg, retry_after);
+    }
+    if status == StatusCode::SERVICE_UNAVAILABLE || error_code == Some("SESSION_EXPIRED") {
+        let msg = upstream_msg.as_deref().unwrap_or("wrapper-lite session or subscription expired");
+        return session_expired(msg);
+    }
+    if status == StatusCode::GATEWAY_TIMEOUT || error_code == Some("UPSTREAM_TIMEOUT") {
+        let msg = upstream_msg.as_deref().unwrap_or("wrapper-lite request timed out");
+        return upstream_timeout(msg, format!("HTTP {}", status.as_u16()));
+    }
+
+    let msg = upstream_msg.unwrap_or_else(|| {
+        if status.is_success() {
+            "wrapper-lite returned an error".to_owned()
+        } else {
+            format!("wrapper-lite returned HTTP {}", status.as_u16())
+        }
+    });
+    gateway_error(&msg)
+}
+
+fn with_no_store(mut response: Response<Body>) -> Response<Body> {
+    response
+        .headers_mut()
+        .insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+    response
 }
 
 /// 带上 wrapper-lite 给出的 `Retry-After`（限流时），调用方据此退避
@@ -562,9 +820,134 @@ fn with_retry_after(mut response: Response<Body>, retry_after: Option<axum::http
     response
 }
 
-/// 上游请求失败：响应只带概要，请求日志中附上具体原因
-fn upstream_error(message: &str, error: impl std::fmt::Display) -> Response<Body> {
-    log::note(internal_error(message), format!("{message}: {error}"))
+/// 上游 HTTP 请求失败：超时返 504 UPSTREAM_TIMEOUT，其他网络/上游失败返 502 UPSTREAM_ERROR（绝不返 500）
+fn upstream_error(message: &str, error: reqwest::Error) -> Response<Body> {
+    if error.is_timeout() {
+        upstream_timeout(message, error)
+    } else {
+        log::note(gateway_error(message), format!("{message}: {error}"))
+    }
+}
+
+/// 上游返回非法/不可用内容：返 502 UPSTREAM_ERROR，并在请求日志中记录具体原因
+fn upstream_failure(message: &str, detail: impl std::fmt::Display) -> Response<Body> {
+    log::note(gateway_error(message), format!("{message}: {detail}"))
+}
+
+/// URL path（去除 query/fragment 后）是否为单文件媒体直链而非 HLS m3u8
+fn is_single_file_media_url(url: &reqwest::Url) -> bool {
+    let path = url.path().to_ascii_lowercase();
+    [".m4a", ".m4p", ".mp4", ".movpkg", ".aac"]
+        .iter()
+        .any(|ext| path.ends_with(ext))
+}
+
+/// 响应 `Content-Type` 是否明确为二进制音频/视频/字节流（绝非 HLS 播放列表）
+fn is_binary_media_content_type(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            let mime = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+            mime.starts_with("audio/") || mime.starts_with("video/") || mime == "application/octet-stream"
+        })
+}
+
+enum ReadM3u8Error {
+    NotPlaylist(String),
+    TooLarge(String),
+    Transport(reqwest::Error),
+}
+
+const MAX_M3U8_LEADING_WS: usize = 256;
+const MAX_M3U8_PREFIX_PROBE: usize = 64 * 1024;
+
+/// 检查已读取的前缀字节是否以（可选 UTF-8 BOM + 可选 ASCII 空白 +）`#EXTM3U` 开头：
+/// - `Ok(true)`：已确认是 HLS 文本播放列表
+/// - `Ok(false)`：当前 chunk 字节尚不足以判定，需继续读取
+/// - `Err(reason)`：确定非 HLS 播放列表（如二进制 MP4 `ftyp` 头），调用方应立即中断流读取
+fn check_m3u8_prefix(buf: &[u8]) -> Result<bool, String> {
+    const BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+    const MAGIC: &[u8] = b"#EXTM3U";
+
+    if buf.is_empty() {
+        return Ok(false);
+    }
+    let after_bom = if buf.starts_with(BOM) {
+        &buf[BOM.len()..]
+    } else if buf.len() < BOM.len() && BOM.starts_with(buf) {
+        return Ok(false);
+    } else {
+        buf
+    };
+    let ws_len = after_bom
+        .iter()
+        .take_while(|&&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        .count();
+    if ws_len > MAX_M3U8_LEADING_WS {
+        return Err("excessive leading whitespace before #EXTM3U".into());
+    }
+    let rest = &after_bom[ws_len..];
+    if rest.is_empty() {
+        return Ok(false);
+    }
+    let cmp_len = rest.len().min(MAGIC.len());
+    if &rest[..cmp_len] != &MAGIC[..cmp_len] {
+        return Err(format!("missing #EXTM3U header (prefix {:02x?})", &rest[..rest.len().min(8)]));
+    }
+    Ok(rest.len() >= MAGIC.len())
+}
+
+/// 流式读取 master m3u8：先检验首段是否为 `#EXTM3U`，遇到单文件 MP4/M4A 二进制流立即停止下载
+///（即使 `Content-Length` 达 100–239 MB 也优先识别为 `NotPlaylist` 而非 `too large`）
+async fn read_m3u8_limited(response: reqwest::Response, what: &str) -> Result<String, ReadM3u8Error> {
+    let declared_len = response.content_length();
+    let mut stream = response.bytes_stream();
+    let mut buf: Vec<u8> = Vec::new();
+    let mut prefix_ok = false;
+
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(ReadM3u8Error::Transport)?;
+        if chunk.is_empty() {
+            continue;
+        }
+        if !prefix_ok {
+            let probe_room = MAX_M3U8_PREFIX_PROBE.saturating_sub(buf.len());
+            let probe_take = chunk.len().min(probe_room);
+            buf.extend_from_slice(&chunk[..probe_take]);
+            match check_m3u8_prefix(&buf) {
+                Ok(true) => {
+                    prefix_ok = true;
+                    if let Some(len) = declared_len {
+                        if len > MAX_TEXT_BYTES as u64 {
+                            return Err(ReadM3u8Error::TooLarge(format!("{what} too large: {len} bytes")));
+                        }
+                    }
+                    let rest = &chunk[probe_take..];
+                    if buf.len().saturating_add(rest.len()) > MAX_TEXT_BYTES {
+                        return Err(ReadM3u8Error::TooLarge(format!("{what} too large (> {MAX_TEXT_BYTES} bytes)")));
+                    }
+                    buf.extend_from_slice(rest);
+                }
+                Ok(false) => {
+                    if buf.len() >= MAX_M3U8_PREFIX_PROBE {
+                        return Err(ReadM3u8Error::NotPlaylist("missing #EXTM3U header".into()));
+                    }
+                }
+                Err(reason) => return Err(ReadM3u8Error::NotPlaylist(reason)),
+            }
+        } else {
+            if buf.len().saturating_add(chunk.len()) > MAX_TEXT_BYTES {
+                return Err(ReadM3u8Error::TooLarge(format!("{what} too large (> {MAX_TEXT_BYTES} bytes)")));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+    }
+
+    if !prefix_ok {
+        return Err(ReadM3u8Error::NotPlaylist("empty or truncated non-HLS body".into()));
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// 文本响应（master m3u8 / MV master）的读取上限，避免异常上游把超大 body 读进内存
@@ -839,6 +1222,358 @@ mod tests {
         let response = reqwest::get(format!("http://{addr}/big")).await.unwrap();
         let err = read_text_limited(response, "master m3u8").await.unwrap_err();
         assert!(err.contains("too large"), "got {err}");
+        server.abort();
+    }
+
+    async fn json_body(response: Response<Body>) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_master_upstream_error_passthrough_and_contract() {
+        let mock = axum::Router::new().route(
+            "/m3u8",
+            axum::routing::get(|axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                match q.get("adamId").map(String::as_str).unwrap_or("") {
+                    "4511" => (
+                        StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+                        HeaderMap::new(),
+                        axum::Json(json!({"code": 1, "errorCode": "REGION_UNAVAILABLE", "region": "tr", "msg": "not available in tr"})),
+                    ),
+                    "4512" => (
+                        StatusCode::OK,
+                        HeaderMap::new(),
+                        axum::Json(json!({"code": 1, "errorCode": "REGION_UNAVAILABLE", "region": "us", "msg": "region locked"})),
+                    ),
+                    "4291" => {
+                        let mut h = HeaderMap::new();
+                        h.insert(axum::http::header::RETRY_AFTER, "12".parse().unwrap());
+                        (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            h,
+                            axum::Json(json!({"code": 1, "errorCode": "UPSTREAM_RATE_LIMITED", "msg": "Apple throttled"})),
+                        )
+                    }
+                    "5031" => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        HeaderMap::new(),
+                        axum::Json(json!({"code": 1, "errorCode": "SESSION_EXPIRED", "msg": "subscription expired"})),
+                    ),
+                    "5041" => (
+                        StatusCode::GATEWAY_TIMEOUT,
+                        HeaderMap::new(),
+                        axum::Json(json!({"code": 1, "errorCode": "UPSTREAM_TIMEOUT", "msg": "Apple request timed out"})),
+                    ),
+                    "5021" => (
+                        StatusCode::OK,
+                        HeaderMap::new(),
+                        axum::Json(json!({"code": 1, "msg": "failed to get m3u8"})),
+                    ),
+                    _ => (
+                        StatusCode::BAD_GATEWAY,
+                        HeaderMap::new(),
+                        axum::Json(json!({"code": 1, "msg": "upstream socket reset"})),
+                    ),
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+        let state = Arc::new(AppState::new(format!("http://{addr}"), 60, 1));
+
+        // 1. 451 REGION_UNAVAILABLE（HTTP 451 + 透传 region）
+        let resp = master_handler(State(state.clone()), axum::extract::Path("4511".into())).await;
+        assert_eq!(resp.status(), StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
+        let v = json_body(resp).await;
+        assert_eq!(v["code"], 1);
+        assert_eq!(v["errorCode"], "REGION_UNAVAILABLE");
+        assert_eq!(v["region"], "tr");
+        assert_eq!(v["msg"], REGION_UNAVAILABLE_SONG_MSG);
+
+        // 2. HTTP 200 + errorCode == REGION_UNAVAILABLE 也升级为 451 并透传 region
+        let resp = master_handler(State(state.clone()), axum::extract::Path("4512".into())).await;
+        assert_eq!(resp.status(), StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
+        let v = json_body(resp).await;
+        assert_eq!(v["errorCode"], "REGION_UNAVAILABLE");
+        assert_eq!(v["region"], "us");
+
+        // 3. 429 UPSTREAM_RATE_LIMITED + Retry-After
+        let resp = master_handler(State(state.clone()), axum::extract::Path("4291".into())).await;
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(resp.headers()[axum::http::header::RETRY_AFTER], "12");
+        let v = json_body(resp).await;
+        assert_eq!(v["errorCode"], "UPSTREAM_RATE_LIMITED");
+
+        // 4. 503 SESSION_EXPIRED
+        let resp = master_handler(State(state.clone()), axum::extract::Path("5031".into())).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let v = json_body(resp).await;
+        assert_eq!(v["errorCode"], "SESSION_EXPIRED");
+        assert_eq!(v["msg"], "subscription expired");
+
+        // 5. 504 UPSTREAM_TIMEOUT
+        let resp = master_handler(State(state.clone()), axum::extract::Path("5041".into())).await;
+        assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+        let v = json_body(resp).await;
+        assert_eq!(v["errorCode"], "UPSTREAM_TIMEOUT");
+        assert_eq!(v["msg"], "Apple request timed out");
+
+        // 6. 模糊的 "failed to get m3u8" 必须返回 502 UPSTREAM_ERROR，绝不甩锅给地区
+        let resp = master_handler(State(state.clone()), axum::extract::Path("5021".into())).await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        let v = json_body(resp).await;
+        assert_eq!(v["errorCode"], "UPSTREAM_ERROR");
+        assert_eq!(v["msg"], "failed to get m3u8");
+
+        // 7. 其他上游 502 保留原始 msg
+        let resp = master_handler(State(state), axum::extract::Path("9999".into())).await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        let v = json_body(resp).await;
+        assert_eq!(v["errorCode"], "UPSTREAM_ERROR");
+        assert_eq!(v["msg"], "upstream socket reset");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_upstream_error_distinguishes_timeout_from_connect_failure() {
+        let app = axum::Router::new().route(
+            "/hang",
+            axum::routing::get(|| async {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                "late"
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = reqwest::Client::new();
+        let timeout_err = client
+            .get(format!("http://{addr}/hang"))
+            .timeout(std::time::Duration::from_millis(40))
+            .send()
+            .await
+            .unwrap_err();
+        let resp = upstream_error("wrapper timed out", timeout_err);
+        assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+        let v = json_body(resp).await;
+        assert_eq!(v["errorCode"], "UPSTREAM_TIMEOUT");
+
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        let conn_err = client.get(format!("http://{closed_addr}/")).send().await.unwrap_err();
+        let resp = upstream_error("wrapper unreachable", conn_err);
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        let v = json_body(resp).await;
+        assert_eq!(v["errorCode"], "UPSTREAM_ERROR");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_master_classic_m4p_zero_traffic_content_type_binary_and_no_variants() {
+        let cdn_hits = Arc::new(AtomicUsize::new(0));
+        let hits = cdn_hits.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock = axum::Router::new()
+            .route(
+                "/m3u8",
+                axum::routing::get(
+                    move |axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                        let url = match q.get("adamId").map(String::as_str).unwrap_or("") {
+                            "1001" => format!("http://{addr}/track.m4a?accessKey=secret123"),
+                            "1002" => format!("http://{addr}/track.m4p"),
+                            "1003" => format!("http://{addr}/asset-audio-ct"),
+                            "1004" => format!("http://{addr}/asset-binary-mp4"),
+                            "1005" => format!("http://{addr}/empty-playlist.m3u8"),
+                            _ => format!("http://{addr}/valid.m3u8"),
+                        };
+                        axum::Json(json!({"code": 0, "data": {"m3u8": url}}))
+                    },
+                ),
+            )
+            .route(
+                "/track.m4a",
+                axum::routing::get(move || {
+                    let hits = hits.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        "should never be fetched"
+                    }
+                }),
+            )
+            .route(
+                "/asset-audio-ct",
+                axum::routing::get(|| async {
+                    // 模拟永不结束的大音频流：Content-Type 命中后必须不读 body 立即返回 422
+                    let stream = futures::stream::pending::<Result<bytes::Bytes, std::io::Error>>();
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "audio/mp4")
+                        .body(Body::from_stream(stream))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/asset-binary-mp4",
+                axum::routing::get(|| async {
+                    // 无后缀 + text/plain + 200 MB 声称大小 + 首 chunk 为 MP4 ftyp：首 chunk 必须立刻中止返回 422
+                    let head = futures::stream::iter(vec![Ok::<bytes::Bytes, std::io::Error>(
+                        bytes::Bytes::from_static(b"\x00\x00\x00\x1cftypM4A \x00\x00\x00\x00M4A mp42"),
+                    )])
+                    .chain(futures::stream::pending());
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "text/plain")
+                        .header(axum::http::header::CONTENT_LENGTH, "239000000")
+                        .body(Body::from_stream(head))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/empty-playlist.m3u8",
+                axum::routing::get(|| async { "#EXTM3U\n#EXT-X-VERSION:7\n" }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+        let state = Arc::new(AppState::new(format!("http://{addr}"), 60, 1));
+
+        // 1. .m4a 后缀：0 流量直返 422 CLASSIC_M4P_ONLY + classicUrl + INFO 日志级别
+        let resp = master_handler(State(state.clone()), axum::extract::Path("1001".into())).await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            resp.extensions().get::<log::LogLevel>().map(|l| l.0),
+            Some(tracing::Level::INFO),
+            "classic M4P/M4A 422 must log at INFO"
+        );
+        let v = json_body(resp).await;
+        assert_eq!(v["errorCode"], "CLASSIC_M4P_ONLY");
+        assert_eq!(v["classicUrl"], format!("http://{addr}/track.m4a?accessKey=secret123"));
+        assert_eq!(cdn_hits.load(Ordering::SeqCst), 0, ".m4a URL must not issue any CDN GET");
+
+        // 2. .m4p 后缀：同样 0 流量返回 422
+        let resp = master_handler(State(state.clone()), axum::extract::Path("1002".into())).await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(json_body(resp).await["errorCode"], "CLASSIC_M4P_ONLY");
+
+        // 3. Content-Type: audio/mp4 立即返回 422（不等待 pending body）
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            master_handler(State(state.clone()), axum::extract::Path("1003".into())),
+        )
+        .await
+        .expect("audio/mp4 response must not block reading body");
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let v = json_body(resp).await;
+        assert_eq!(v["errorCode"], "CLASSIC_M4P_ONLY");
+        assert_eq!(v["classicUrl"], format!("http://{addr}/asset-audio-ct"));
+
+        // 4. 无后缀 + 非 audio Content-Type + 239MB MP4 二进制流：读首 chunk 后立即返回 422（不是 too large 502）
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            master_handler(State(state.clone()), axum::extract::Path("1004".into())),
+        )
+        .await
+        .expect("binary MP4 stream must abort after first chunk");
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let v = json_body(resp).await;
+        assert_eq!(v["errorCode"], "CLASSIC_M4P_ONLY");
+        assert_eq!(v["classicUrl"], format!("http://{addr}/asset-binary-mp4"));
+
+        // 5. 合法 #EXTM3U 但 No variants：返 422 CLASSIC_M4P_ONLY 且 msg 保留 "No variants" 兼容旧调用方
+        let resp = master_handler(State(state), axum::extract::Path("1005".into())).await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let v = json_body(resp).await;
+        assert_eq!(v["errorCode"], "CLASSIC_M4P_ONLY");
+        assert!(v["msg"].as_str().unwrap_or("").contains("No variants"));
+        assert_eq!(v["classicUrl"], format!("http://{addr}/empty-playlist.m3u8"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_mv_handlers_passthrough_structured_errors() {
+        let mock = axum::Router::new().route(
+            "/webplayback",
+            axum::routing::get(|axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                match q.get("adamId").map(String::as_str).unwrap_or("") {
+                    "451" => (
+                        StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+                        HeaderMap::new(),
+                        axum::Json(json!({"code": 1, "errorCode": "REGION_UNAVAILABLE", "region": "tr", "msg": "mv unavailable"})),
+                    ),
+                    "429" => {
+                        let mut h = HeaderMap::new();
+                        h.insert(axum::http::header::RETRY_AFTER, "5".parse().unwrap());
+                        (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            h,
+                            axum::Json(json!({"code": 1, "errorCode": "UPSTREAM_RATE_LIMITED", "msg": "too fast"})),
+                        )
+                    }
+                    "503" => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        HeaderMap::new(),
+                        axum::Json(json!({"code": 1, "errorCode": "SESSION_EXPIRED", "msg": "relogin required"})),
+                    ),
+                    "504" => (
+                        StatusCode::GATEWAY_TIMEOUT,
+                        HeaderMap::new(),
+                        axum::Json(json!({"code": 1, "errorCode": "UPSTREAM_TIMEOUT", "msg": "timed out"})),
+                    ),
+                    _ => (
+                        StatusCode::BAD_GATEWAY,
+                        HeaderMap::new(),
+                        axum::Json(json!({"code": 1, "msg": "raw mv failure"})),
+                    ),
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+        let state = Arc::new(AppState::new(format!("http://{addr}"), 60, 1));
+
+        for handler_is_master in [false, true] {
+            let call = |id: &str| {
+                let state = state.clone();
+                let id = id.to_owned();
+                async move {
+                    if handler_is_master {
+                        mv_master_handler(State(state), axum::extract::Path(id)).await
+                    } else {
+                        mv_webplayback_handler(State(state), axum::extract::Path(id)).await
+                    }
+                }
+            };
+
+            let r451 = call("451").await;
+            assert_eq!(r451.status(), StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
+            let v = json_body(r451).await;
+            assert_eq!(v["errorCode"], "REGION_UNAVAILABLE");
+            assert_eq!(v["region"], "tr");
+            assert_eq!(v["msg"], REGION_UNAVAILABLE_MV_MSG);
+
+            let r429 = call("429").await;
+            assert_eq!(r429.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(r429.headers()[axum::http::header::RETRY_AFTER], "5");
+            assert_eq!(json_body(r429).await["errorCode"], "UPSTREAM_RATE_LIMITED");
+
+            let r503 = call("503").await;
+            assert_eq!(r503.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(json_body(r503).await["errorCode"], "SESSION_EXPIRED");
+
+            let r504 = call("504").await;
+            assert_eq!(r504.status(), StatusCode::GATEWAY_TIMEOUT);
+            assert_eq!(json_body(r504).await["errorCode"], "UPSTREAM_TIMEOUT");
+
+            let r502 = call("502").await;
+            assert_eq!(r502.status(), StatusCode::BAD_GATEWAY);
+            let v = json_body(r502).await;
+            assert_eq!(v["errorCode"], "UPSTREAM_ERROR");
+            assert_eq!(v["msg"], "raw mv failure");
+        }
         server.abort();
     }
 }

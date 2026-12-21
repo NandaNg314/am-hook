@@ -258,9 +258,15 @@ export function createStoredZipStream(plan) {
       yield buildLocalHeader(entry);
       let streamed = 0;
       const rs = fs.createReadStream(entry.fullPath, { highWaterMark: 256 * 1024 });
-      for await (const chunk of rs) {
-        streamed += chunk.length;
-        yield chunk;
+      try {
+        for await (const chunk of rs) {
+          streamed += chunk.length;
+          yield chunk;
+        }
+      } finally {
+        if (!rs.destroyed) {
+          try { rs.destroy(); } catch {}
+        }
       }
       if (streamed !== entry.size) {
         throw new Error(`流式 ZIP 校验失败: ${entry.name} 大小变化 (${streamed} !== ${entry.size})`);
@@ -291,9 +297,19 @@ function escapeMultipartParam(str) {
   return String(str || '').replace(/[\r\n]/g, ' ').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
 
+function makeUploadAbortError(reason) {
+  if (reason instanceof Error) {
+    if (!reason.name || reason.name === 'Error') reason.name = 'AbortError';
+    return reason;
+  }
+  const err = new Error(reason ? String(reason) : 'Upload aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
 /**
  * 内部通用精确 `Content-Length` multipart/form-data 流式上传引擎。
- * 按顺序写入表单文本字段 → 实体文件/压缩流 → 尾边界，发生超时、超限或早回响应时立即销毁底层流。
+ * 按顺序写入表单文本字段 → 实体文件/压缩流 → 尾边界，发生超时、超限、外部 signal 中止或早回响应时立即销毁底层流。
  */
 function postMultipartStream(urlStr, {
   totalSize,
@@ -303,8 +319,13 @@ function postMultipartStream(urlStr, {
   mimeType = 'application/octet-stream',
   timeoutMs = 300000,
   maxResponseBytes = 2 * 1024 * 1024,
+  signal = null,
   label = '流式'
 } = {}) {
+  if (signal?.aborted) {
+    return Promise.reject(makeUploadAbortError(signal.reason));
+  }
+
   const boundary = `----AmHookZipBoundary${crypto.randomBytes(12).toString('hex')}`;
   const prefixParts = [];
   for (const [k, v] of Object.entries(fields)) {
@@ -333,11 +354,19 @@ function postMultipartStream(urlStr, {
     let settled = false;
     let bodyStream = null;
     let timer = null;
+    let onAbort = null;
     const finish = (err, res) => {
       if (settled) return;
       settled = true;
-      if (timer) clearTimeout(timer);
-      // 响应结算后立即中止上游读流，防止早回错误（如 413）时继续后台空读磁盘
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (signal && onAbort) {
+        try { signal.removeEventListener('abort', onAbort); } catch {}
+        onAbort = null;
+      }
+      // 响应结算或中止后立即销毁上游读流，防止继续后台空读磁盘
       if (bodyStream) {
         try { bodyStream.destroy(); } catch {}
         bodyStream = null;
@@ -388,8 +417,19 @@ function postMultipartStream(urlStr, {
 
     timer = setTimeout(() => {
       const err = new Error(`${label}上传超时 (${Math.round(timeoutMs / 1000)}s)`);
+      err.code = 'ETIMEDOUT';
       finish(err);
     }, timeoutMs);
+    timer.unref?.();
+
+    if (signal) {
+      onAbort = () => finish(makeUploadAbortError(signal.reason));
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
 
     req.on('error', (err) => finish(err));
 
@@ -405,16 +445,26 @@ function postMultipartStream(urlStr, {
             r();
             return;
           }
-          const onErr = (err) => {
+          const cleanupWait = () => {
             req.removeListener('drain', onDrain);
+            req.removeListener('error', onErr);
+            req.removeListener('close', onClose);
+          };
+          const onErr = (err) => {
+            cleanupWait();
             j(err);
           };
+          const onClose = () => {
+            cleanupWait();
+            j(new Error('upload closed'));
+          };
           const onDrain = () => {
-            req.removeListener('error', onErr);
+            cleanupWait();
             r();
           };
           req.once('drain', onDrain);
           req.once('error', onErr);
+          req.once('close', onClose);
         });
         if (settled) return;
         bodyStream = createBodyStream();
@@ -438,7 +488,8 @@ export function postMultipartZipStream(urlStr, plan, {
   fields = {},
   mimeType = 'application/zip',
   timeoutMs = 300000,
-  maxResponseBytes = 2 * 1024 * 1024
+  maxResponseBytes = 2 * 1024 * 1024,
+  signal = null
 } = {}) {
   return postMultipartStream(urlStr, {
     totalSize: plan.totalSize,
@@ -448,6 +499,7 @@ export function postMultipartZipStream(urlStr, plan, {
     mimeType,
     timeoutMs,
     maxResponseBytes,
+    signal,
     label: '流式 ZIP '
   });
 }
@@ -462,8 +514,12 @@ export async function postMultipartFileStream(urlStr, filePath, {
   mimeType = 'application/octet-stream',
   timeoutMs = 300000,
   maxResponseBytes = 2 * 1024 * 1024,
-  highWaterMark = 256 * 1024
+  highWaterMark = 256 * 1024,
+  signal = null
 } = {}) {
+  if (signal?.aborted) {
+    throw makeUploadAbortError(signal.reason);
+  }
   const stat = await fs.promises.stat(filePath);
   if (!stat.isFile()) {
     throw new Error(`流式上传目标不是常规文件: ${filePath}`);
@@ -479,6 +535,7 @@ export async function postMultipartFileStream(urlStr, filePath, {
         const rs = fs.createReadStream(filePath, { highWaterMark });
         try {
           for await (const chunk of rs) {
+            if (signal?.aborted) throw makeUploadAbortError(signal.reason);
             streamed += chunk.length;
             yield chunk;
           }
@@ -498,6 +555,7 @@ export async function postMultipartFileStream(urlStr, filePath, {
     mimeType,
     timeoutMs,
     maxResponseBytes,
+    signal,
     label: '流式单文件'
   });
 }

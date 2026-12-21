@@ -404,8 +404,14 @@ fn spawn_readahead(state: &Arc<AppState>, track: &Arc<Track>, target: &str, idx:
     if idx >= track.segments.len() || state.segments.contains(&(track.fileuri.clone(), idx)) {
         return;
     }
+    // 预读属于尽力而为的优化：槽位已满时直接跳过，不堆积无界后台任务与并发拉流
+    let Ok(permit) = state.readahead_semaphore.clone().try_acquire_owned() else {
+        debug!(idx, "Readahead skipped: concurrency limit reached");
+        return;
+    };
     let (state, track, target) = (state.clone(), track.clone(), target.to_string());
     tokio::spawn(async move {
+        let _permit = permit;
         if let Err(e) = load_segment(&state, &track, &target, idx).await {
             debug!(idx, error = %e, "Readahead failed");
         }
@@ -722,5 +728,63 @@ mod tests {
         state.hook_semaphore.close();
         let response = acquire_hook_permit(&state).await.err().expect("closed limiter must fail");
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn test_spawn_readahead_respects_bounded_semaphore() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let app = axum::Router::new().route(
+            "/seg",
+            axum::routing::get(move || {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    "0123456789abcdef"
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let state = Arc::new(AppState::new("http://127.0.0.1:12340".into(), 60, 1));
+        let track = Arc::new(Track::new(
+            "123".into(),
+            String::new(),
+            "test_m.mp4".into(),
+            "8@8".into(),
+            vec![
+                crate::state::Segment { offset: 0, length: 8, key: KeyKind::None, key_index: 0 },
+                crate::state::Segment { offset: 8, length: 8, key: KeyKind::None, key_index: 0 },
+            ],
+        ));
+        let target = format!("http://{addr}/seg");
+
+        // 占满全部预读槽位后，spawn_readahead 必须直接跳过，不触发任何上游请求
+        let held = state
+            .readahead_semaphore
+            .clone()
+            .acquire_many_owned(crate::state::READAHEAD_MAX_CONCURRENCY as u32)
+            .await
+            .unwrap();
+        spawn_readahead(&state, &track, &target, 1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "saturated readahead semaphore must drop readahead");
+
+        // 释放槽位后可正常发起预读，并缓存到 segments
+        drop(held);
+        spawn_readahead(&state, &track, &target, 1);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !state.segments.contains(&(track.fileuri.clone(), 1)) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("readahead should complete once semaphore permits are free");
+        assert!(hits.load(Ordering::SeqCst) >= 1);
+        assert_eq!(state.readahead_semaphore.available_permits(), crate::state::READAHEAD_MAX_CONCURRENCY);
+        server.abort();
     }
 }

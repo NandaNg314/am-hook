@@ -1,7 +1,16 @@
 // 专辑页（/https://music.apple.com/{cc}/album/{slug}/{id}），由 app.mjs 挂载
 import { createActions, ICON as ACTION_ICON, openRegionCheck, playable, targetOf, normalizeArtistName, toSimplified, isChineseArtistAlias, isChineseGenre } from './actions.mjs';
 import { createDetailHeader } from './detail-header.mjs';
-import { downloadDecryptedTrack, saveBlob, saveTextFile, fetchSongMeta } from './local-download.mjs';
+import {
+  downloadDecryptedTrack,
+  saveBlob,
+  saveTextFile,
+  fetchSongMeta,
+  formatParseError,
+  selectBestVariant,
+  sleepWithSignals,
+  combineAbortSignals,
+} from './local-download.mjs';
 
 const { formatTime, qualityIcon } = window.AmHook;
 const { AmDecrypt, AmI18n } = window;
@@ -609,6 +618,7 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
 
   let currentBatchMode = null;
   let batchAbortController = null;
+  let batchRunning = false;
 
   function renderCustomAlbumI18n() {
     const isEn = AmI18n.lang === 'en';
@@ -746,6 +756,10 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
 
   batchGofileBtn?.addEventListener('click', () => {
     const isEn = AmI18n.lang === 'en';
+    if (batchRunning) {
+      toast(isEn ? 'A batch task is already running' : '当前已有批量任务正在进行，请先等待完成或取消');
+      return;
+    }
     renderCustomAlbumI18n();
     currentBatchMode = 'gofile';
     if (batchModalTitle) batchModalTitle.textContent = isEn ? '☁️ Transfer Album to Gofile (2000M High-Speed)' : '☁️ 转存全辑至 Gofile (VPS 2000M 极速)';
@@ -758,6 +772,10 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
 
   batchDlBtn?.addEventListener('click', () => {
     const isEn = AmI18n.lang === 'en';
+    if (batchRunning) {
+      toast(isEn ? 'A batch task is already running' : '当前已有批量任务正在进行，请先等待完成或取消');
+      return;
+    }
     renderCustomAlbumI18n();
     currentBatchMode = 'local';
     if (batchModalTitle) batchModalTitle.textContent = isEn ? '📥 Batch Download Album to Device' : '📥 批量下载全辑到本机';
@@ -769,6 +787,11 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
   });
 
   batchModalConfirm?.addEventListener('click', () => {
+    if (batchRunning) {
+      toast(AmI18n.lang === 'en' ? 'A batch task is already running' : '当前已有批量任务正在进行，请先等待完成或取消');
+      batchModal?.close();
+      return;
+    }
     batchModal?.close();
     const q = batchQualitySelect ? batchQualitySelect.value : 'Lossless';
     const lyricsFormat = batchLyricsFormat ? batchLyricsFormat.value : 'lrc';
@@ -799,6 +822,12 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
     const dlTracks = songs();
     if (!dlTracks.length) return;
     const isEn = AmI18n.lang === 'en';
+    if (batchRunning) {
+      toast(isEn ? 'A batch task is already running' : '当前已有批量任务正在进行，请先等待完成或取消');
+      return;
+    }
+    batchRunning = true;
+    try {
 
     // 前置配额预检查：剩余配额不足以覆盖整辑曲目时直接拦截，避免逐首打到撞墙浪费服务器资源
     try {
@@ -897,13 +926,16 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
           }),
           signal: batchSig
         });
-        const resJson = await resp.json();
-        if (resJson.status === 'ok' && resJson.data) {
+        const resJson = await resp.json().catch(() => ({}));
+        if (resp.ok && resJson.status === 'ok' && resJson.data) {
           if (resJson.data.folderId && !parentFolder) parentFolder = resJson.data.folderId;
           if (resJson.data.guestToken && !guestToken) guestToken = resJson.data.guestToken;
           if (resJson.data.downloadPage) finalDownloadPage = resJson.data.downloadPage;
           successCount++;
-        } else if (resp.status === 429 || /配额|上限|Too Many|quota/i.test(resJson.error || '')) {
+        } else if (
+          (resp.status === 429 && resJson.errorCode !== 'UPSTREAM_RATE_LIMITED') ||
+          /配额|上限|quota/i.test(resJson.error || '')
+        ) {
           // 配额不足：立即中止整批，明确报错（不留着继续跑浪费资源）
           const msg = resJson.error || (isEn ? 'Daily transfer quota exceeded' : '今日转存配额不足');
           batchAbortReason = msg;
@@ -914,7 +946,7 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
         } else {
           // 失败曲目收集后随 finalize 上交，服务端在包内生成 error.log
           failedCount++;
-          lastTrackError = resJson.error || `HTTP ${resp.status}`;
+          lastTrackError = formatParseError(resp.status, { ...resJson, msg: resJson.error || resJson.msg });
           failedTracks.push({
             title: songTitle,
             artist: attr.artistName || artistName,
@@ -922,7 +954,7 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
             error: lastTrackError,
             adamId: t.id
           });
-          console.warn(`[Batch] 曲目《${songTitle}》转存失败:`, resJson.error);
+          console.warn(`[Batch] 曲目《${songTitle}》转存失败:`, lastTrackError);
         }
       } catch (err) {
         if (!batchSig.aborted) {
@@ -1013,31 +1045,36 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
             meta: { album: albumTitle }
           })
         });
-        const finJson = await finResp.json();
-        if (finJson.status === 'ok' && finJson.data) {
+        const finJson = await finResp.json().catch(() => ({}));
+        if (finResp.ok && finJson.status === 'ok' && finJson.data) {
           if (finJson.data.downloadPage) finalDownloadPage = finJson.data.downloadPage;
           if (finJson.data.folderId) parentFolder = finJson.data.folderId;
           if (finJson.data.guestToken) guestToken = finJson.data.guestToken;
           finalizeOk = true;
-        } else if (finJson.error) {
-          finalizeError = finJson.error;
+        } else {
+          finalizeError = formatParseError(finResp.status, { ...finJson, msg: finJson.error || finJson.msg });
         }
       } catch (err) {
         finalizeError = err.message;
         console.warn('[Batch] 全辑 ZIP 打包直传请求中断，稍后补查结果:', err.message);
       }
 
-      // 结果未知：用 batchId 向服务端补查（服务端留档 2 小时）
+      // 结果未知：用 batchId 向服务端补查（服务端留档 2 小时）；切页或取消时立刻中止轮询
       if (!finalizeOk && !finalDownloadPage) {
         if (batchStatusDetail) batchStatusDetail.textContent = isEn ? 'Verifying cloud upload result...' : '正在确认云端结果...';
         for (let attempt = 0; attempt < 6; attempt++) {
-          if (attempt > 0) await new Promise((r) => setTimeout(r, 15000));
+          if (signal.aborted || batchSig.aborted) break;
+          if (attempt > 0) {
+            const waited = await sleepWithSignals(15000, signal, batchSig);
+            if (!waited || signal.aborted || batchSig.aborted) break;
+          }
+          const reqAbort = combineAbortSignals(10000, signal, batchSig);
           try {
             const q = await fetch(`/api/cloud-transfer-result?batchId=${encodeURIComponent(batchSessionId)}`, {
-              signal: AbortSignal.timeout(10000)
+              signal: reqAbort.signal
             });
-            const qj = await q.json();
-            if (qj.status === 'ok' && qj.data) {
+            const qj = await q.json().catch(() => ({}));
+            if (q.ok && qj.status === 'ok' && qj.data) {
               if (qj.data.downloadPage) finalDownloadPage = qj.data.downloadPage;
               if (qj.data.folderId) parentFolder = qj.data.folderId;
               if (qj.data.guestToken) guestToken = qj.data.guestToken;
@@ -1045,7 +1082,9 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
               console.log('[Batch] 补查成功，已取回云端链接');
               break;
             }
-          } catch {}
+          } catch {} finally {
+            reqAbort.cleanup();
+          }
         }
       }
     }
@@ -1097,12 +1136,22 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
       if (batchStatusDetail) batchStatusDetail.textContent = isEn ? 'Could not create Gofile link, please retry later' : '未能创建网盘链接，请稍后重试';
       toast(isEn ? 'Transfer failed: could not create Gofile link' : '转存失败，未能创建网盘链接');
     }
+    } finally {
+      batchRunning = false;
+      batchAbortController = null;
+    }
   }
 
   async function runBatchLocal(quality, embedLyrics, saveFormats, lyricsFormat, translateLyrics = false, ruby = false, rubyMode = 'roman') {
     const dlTracks = songs();
     if (!dlTracks.length) return;
     const isEn = AmI18n.lang === 'en';
+    if (batchRunning) {
+      toast(isEn ? 'A batch task is already running' : '当前已有批量任务正在进行，请先等待完成或取消');
+      return;
+    }
+    batchRunning = true;
+    try {
 
     // 本机批量下载同样消耗 VPS 出站带宽，预先扣除整批配额；失败或取消时按 reservationId 退回未下载曲目额度
     let quotaReservationId = null;
@@ -1154,25 +1203,25 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
 
       try {
         const parseRes = await fetch(`/parse/song/${t.id}`, { signal: batchSig });
-        const parseData = await parseRes.json();
-        const variants = parseData.variants || [];
-        if (!variants.length) {
-          // 无可用音频流：通常是该曲在当前账号地区无版权/未上架
+        const parseData = await parseRes.json().catch(() => ({}));
+        const variants = Array.isArray(parseData.variants) ? parseData.variants : [];
+        if (!parseRes.ok || !parseData.masterUrl || !variants.length) {
           failReasons.push({
             title: songTitle,
             artist: attr.artistName || '',
-            reason: isEn ? 'Unavailable in resolving account region' : '此歌曲在解析账号所属地区无可用音频流（可能无版权或未上架）'
+            reason: formatParseError(parseRes.status, parseData, { isMv: false })
           });
           continue;
         }
 
-        let selected = variants.find(v => v.codecs === 'alac') || variants[0];
-        if (quality === 'Hi-Res') {
-          selected = variants.find(v => v.codecs === 'alac' && (v.sample_rate > 48000 || v.bit_depth > 16)) || selected;
-        } else if (quality === 'Atmos') {
-          selected = variants.find(v => v.codecs && v.codecs.includes('ec-3')) || selected;
-        } else if (quality === 'AAC') {
-          selected = variants.find(v => v.codecs && v.codecs.includes('mp4a')) || variants[0];
+        const selected = selectBestVariant(variants, quality);
+        if (!selected) {
+          failReasons.push({
+            title: songTitle,
+            artist: attr.artistName || '',
+            reason: formatParseError(parseRes.status, parseData, { isMv: false })
+          });
+          continue;
         }
 
         // 曲目 M4A 名称：优先用逐曲元数据（含华语名补全），失败退回专辑信息
@@ -1281,6 +1330,10 @@ export function mount({ root, url, signal, player, navigate, onLangChange, toast
       ? `Local download finished: ${okCount} succeeded, ${failReasons.length} failed\n${lines.join('\n')}`
       : `本机下载完成：成功 ${okCount} 首，失败 ${failReasons.length} 首\n${lines.join('\n')}`);
     console.warn('[Batch DL] 失败明细:', failReasons);
+    } finally {
+      batchRunning = false;
+      batchAbortController = null;
+    }
   }
 
   if (!albumId) {

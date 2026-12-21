@@ -26,10 +26,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-
-const execFileAsync = promisify(execFile);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -687,21 +684,27 @@ class MediaWasmSessionImpl {
   }
 
   /**
-   * Decrypt one media fragment. `rawSeg` is NOT modified (a copy is passed to WASM) so that callers
-   * can safely retry. Returns the clear fragment bytes.
+   * Decrypt one media fragment. `_invoke` copies `rawSeg` directly into WASM linear memory without
+   * mutating the caller buffer, so no intermediate full-fragment JS copy is needed.
+   * Returns a fresh decoupled Uint8Array slice containing the clear fragment bytes.
    * @param {string} name
    * @param {Uint8Array|Buffer} rawSeg
    * @param {Uint8Array} keyBytes 16-byte content key
    * @param {number} [seq]
    */
   decryptFragment(name, rawSeg, keyBytes, seq = 0) {
-    const src = rawSeg instanceof Uint8Array ? rawSeg : new Uint8Array(rawSeg);
-    const copy = new Uint8Array(src.length);
-    copy.set(src);
+    const src = rawSeg instanceof Uint8Array
+      ? rawSeg
+      : (ArrayBuffer.isView(rawSeg)
+        ? new Uint8Array(rawSeg.buffer, rawSeg.byteOffset, rawSeg.byteLength)
+        : new Uint8Array(rawSeg));
     if (!keyBytes || keyBytes.length !== 16) throw new Error('Invalid content key (expected 16 bytes)');
-    const key = keyBytes instanceof Uint8Array ? keyBytes : new Uint8Array(keyBytes);
-    const out = this._invoke('media_fragment', [String(name), copy, key, 0, Number(seq) >>> 0]);
-    return out;
+    const key = keyBytes instanceof Uint8Array
+      ? keyBytes
+      : (ArrayBuffer.isView(keyBytes)
+        ? new Uint8Array(keyBytes.buffer, keyBytes.byteOffset, keyBytes.byteLength)
+        : new Uint8Array(keyBytes));
+    return this._invoke('media_fragment', [String(name), src, key, 0, Number(seq) >>> 0]);
   }
 
   /** Release the WASM-side stream state for `name`. */
@@ -748,6 +751,118 @@ export async function createMediaWasmSession(opts = {}) {
 
 /* ==================== 5. HTTP helpers ==================== */
 
+function makeAbortError(reason) {
+  if (reason instanceof Error) {
+    if (reason.name !== 'AbortError') {
+      const wrapped = new Error(reason.message || 'Aborted', { cause: reason });
+      wrapped.name = 'AbortError';
+      wrapped.code = 'ABORT_ERR';
+      return wrapped;
+    }
+    return reason;
+  }
+  const err = new Error(reason ? String(reason) : 'Aborted');
+  err.name = 'AbortError';
+  err.code = 'ABORT_ERR';
+  return err;
+}
+
+function isAbortLikeError(err, signal) {
+  if (signal?.aborted) return true;
+  if (!err) return false;
+  return err.name === 'AbortError' || err.code === 'ABORT_ERR';
+}
+
+function createMvHttpError(message, { statusCode = 500, errorCode = 'TRANSFER_ERROR', cause } = {}) {
+  const err = new Error(message || 'MV error', cause !== undefined ? { cause } : undefined);
+  err.statusCode = statusCode;
+  err.errorCode = errorCode;
+  return err;
+}
+
+/**
+ * 执行外部子进程（ffmpeg / ffprobe），支持 AbortSignal 与超时先 SIGTERM、1.5s 后兜底 SIGKILL 防止僵尸进程。
+ */
+function execFileWithSignal(cmd, args, { timeout = 30000, maxBuffer = 8 * 1024 * 1024, signal } = {}) {
+  if (signal?.aborted) {
+    return Promise.reject(makeAbortError(signal.reason));
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timedOut = false;
+    let aborted = false;
+    let timeoutTimer = null;
+    let killTimer = null;
+    let child = null;
+
+    const cleanup = () => {
+      if (timeoutTimer) { clearTimeout(timeoutTimer); timeoutTimer = null; }
+      if (killTimer) { clearTimeout(killTimer); killTimer = null; }
+      if (signal && onAbort) {
+        try { signal.removeEventListener('abort', onAbort); } catch {}
+      }
+    };
+
+    const terminateChild = () => {
+      if (!child || child.exitCode !== null || child.signalCode !== null) return;
+      try { child.kill('SIGTERM'); } catch {}
+      if (!killTimer) {
+        killTimer = setTimeout(() => {
+          if (child && child.exitCode === null && child.signalCode === null) {
+            try { child.kill('SIGKILL'); } catch {}
+          }
+        }, 1500);
+        killTimer.unref?.();
+      }
+    };
+
+    const onAbort = () => {
+      aborted = true;
+      terminateChild();
+      if (!settled) {
+        settled = true;
+        cleanup();
+        reject(makeAbortError(signal.reason));
+      }
+    };
+
+    child = execFile(cmd, args, { timeout: 0, maxBuffer }, (err, stdout, stderr) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (aborted || signal?.aborted) {
+        reject(makeAbortError(signal?.reason));
+        return;
+      }
+      if (timedOut) {
+        const tErr = new Error(`${cmd} timed out after ${timeout}ms`);
+        tErr.code = 'ETIMEDOUT';
+        tErr.killed = true;
+        tErr.stderr = stderr;
+        reject(tErr);
+        return;
+      }
+      if (err) {
+        if (stderr && !err.stderr) err.stderr = stderr;
+        reject(err);
+        return;
+      }
+      resolve({ stdout, stderr });
+    });
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    if (timeout > 0) {
+      timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        terminateChild();
+      }, timeout);
+      timeoutTimer.unref?.();
+    }
+  });
+}
+
 function makeAbortSignal(signal, timeoutMs) {
   const t = AbortSignal.timeout(timeoutMs);
   if (!signal) return t;
@@ -756,7 +871,7 @@ function makeAbortSignal(signal, timeoutMs) {
 }
 
 function throwIfAborted(signal) {
-  if (signal?.aborted) throw signal.reason || new Error('Aborted');
+  if (signal?.aborted) throw makeAbortError(signal.reason);
 }
 
 async function readResponseLimited(res, maxBytes) {
@@ -911,8 +1026,13 @@ async function fetchWithRetry(fn, { signal, retries = MV_SEGMENT_RETRIES } = {})
       if (err?.code === 'MV_BLOCKED_URL') throw err;
       if (attempt < retries) {
         await new Promise((resolve) => {
-          const timer = setTimeout(resolve, 250 * (attempt + 1));
-          if (signal) signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+          const onAbort = () => { clearTimeout(timer); resolve(); };
+          const timer = setTimeout(() => {
+            if (signal) try { signal.removeEventListener('abort', onAbort); } catch {}
+            resolve();
+          }, 250 * (attempt + 1));
+          timer.unref?.();
+          if (signal) signal.addEventListener('abort', onAbort, { once: true });
         });
       }
     }
@@ -935,22 +1055,48 @@ async function obtainLicenseKey(keyUri, { wasm, hookBase, adamId, signal }) {
   const ch = wasm.challenge(keyUri);
   let licenseB64;
   try {
-    const licRes = await fetch(`${String(hookBase || '').replace(/\/+$/, '')}/mv/license`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        adamId: String(adamId),
-        uri: ch.uri,
-        challenge: ch.challenge,
-        'drm-type': 'pr'
-      }),
-      signal: makeAbortSignal(signal, 30000)
-    });
+    let licRes;
+    try {
+      licRes = await fetch(`${String(hookBase || '').replace(/\/+$/, '')}/mv/license`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          adamId: String(adamId),
+          uri: ch.uri,
+          challenge: ch.challenge,
+          'drm-type': 'pr'
+        }),
+        signal: makeAbortSignal(signal, 30000)
+      });
+    } catch (fetchErr) {
+      if (signal?.aborted) throw makeAbortError(signal.reason);
+      if (fetchErr?.name === 'TimeoutError' || /timeout|ETIMEDOUT/i.test(String(fetchErr?.message || ''))) {
+        throw createMvHttpError('请求 Apple 或解析服务超时，请稍后重试', { statusCode: 504, errorCode: 'UPSTREAM_TIMEOUT', cause: fetchErr });
+      }
+      throw createMvHttpError(`MV license request failed: ${fetchErr.message}`, { statusCode: 502, errorCode: 'UPSTREAM_ERROR', cause: fetchErr });
+    }
     const raw = await readResponseLimited(licRes, 4 * 1024 * 1024);
     let data;
     try { data = JSON.parse(raw.toString('utf8')); } catch { data = null; }
     if (!licRes.ok || !data || data.code !== 0 || !data.data?.license) {
-      throw new Error(`MV license failed: ${data?.msg || `HTTP ${licRes.status}`}`);
+      const upstreamCode = String(data?.errorCode || '').trim();
+      const rawMsg = data?.msg || data?.error || `HTTP ${licRes.status}`;
+      if (licRes.status === 451 || upstreamCode === 'REGION_UNAVAILABLE') {
+        throw createMvHttpError(rawMsg, { statusCode: 451, errorCode: 'REGION_UNAVAILABLE' });
+      }
+      if (licRes.status === 429 || upstreamCode === 'UPSTREAM_RATE_LIMITED') {
+        throw createMvHttpError(rawMsg, { statusCode: 429, errorCode: 'UPSTREAM_RATE_LIMITED' });
+      }
+      if (licRes.status === 503 || upstreamCode === 'SESSION_EXPIRED') {
+        throw createMvHttpError(rawMsg, { statusCode: 503, errorCode: 'SESSION_EXPIRED' });
+      }
+      if (licRes.status === 504 || upstreamCode === 'UPSTREAM_TIMEOUT') {
+        throw createMvHttpError(rawMsg, { statusCode: 504, errorCode: 'UPSTREAM_TIMEOUT' });
+      }
+      throw createMvHttpError(`MV license failed: ${rawMsg}`, {
+        statusCode: licRes.status === 502 ? 502 : 500,
+        errorCode: upstreamCode || (licRes.status === 502 ? 'UPSTREAM_ERROR' : 'DECRYPT_ERROR')
+      });
     }
     licenseB64 = data.data.license;
   } catch (err) {
@@ -989,105 +1135,148 @@ export async function downloadAndDecryptMvTrack(opts) {
     wasm,
     signal,
     onProgress,
-    keyCache = new Map()
+    keyCache = new Map(),
+    keyInFlight = new Map()
   } = opts || {};
   if (!trackUrl) throw new Error('Missing trackUrl');
   if (!outPath) throw new Error('Missing outPath');
   if (!wasm) throw new Error('Missing wasm session');
 
-  // 1. media playlist
-  const playlist = await fetchWithRetry(
-    () => fetchPlaylistText(trackUrl, { signal, hookBase }),
-    { signal, retries: 1 }
-  );
-  const media = parseMvMedia(playlist.text, playlist.finalUrl);
-  const initRef = JSON.stringify(media.init);
-  if (media.segments.some((s) => JSON.stringify(s.init) !== initRef)) {
-    throw new Error('Changing initialization segments are not supported');
+  // 轨道级内部子 AbortController：联动外部 signal，且任一分片彻底失败时立即 abort 掐断窗口内其余在途请求
+  const trackAbort = new AbortController();
+  const onExternalAbort = () => trackAbort.abort(signal.reason || makeAbortError());
+  if (signal) {
+    if (signal.aborted) throw makeAbortError(signal.reason);
+    signal.addEventListener('abort', onExternalAbort, { once: true });
   }
+  const trackSignal = trackAbort.signal;
 
-  // 2. PlayReady keys (deduplicated) -> license -> 16-byte key
-  const keys = new Map();
-  const keyUris = [...new Set(media.segments.map((s) => s.key).filter(Boolean))];
-  for (const uri of keyUris) {
-    let key = keyCache.get(uri);
-    if (!key) {
-      key = await obtainLicenseKey(uri, { wasm, hookBase, adamId, signal });
-      keyCache.set(uri, key);
-    }
-    keys.set(uri, key);
-  }
-  const zeroKey = new Uint8Array(16);
-
-  // 3. init segment -> clear init -> write
-  const initRaw = await fetchWithRetry(
-    () => fetchMediaResource(media.init, { signal, hookBase, timeoutMs: MV_SEGMENT_TIMEOUT_MS }),
-    { signal }
-  );
-  const clearInit = wasm.initTrack(trackName, initRaw, baseId);
-  const fh = await fs.promises.open(outPath, 'w');
-  let totalBytes = 0;
   try {
-    await fh.write(Buffer.from(clearInit.buffer, clearInit.byteOffset, clearInit.byteLength));
-    totalBytes += clearInit.byteLength;
-
-    // 4. bounded concurrency (window = 2 * concurrency), in-order decrypt + write, immediate buffer release
-    const concurrency = opts.concurrency || mvSegConcurrency();
-    const maxWindow = Math.max(1, concurrency) * 2;
-    const segments = media.segments;
-    const pending = new Map(); // index -> Promise<Uint8Array>
-    let ahead = 0;
-
-    const startFetch = (i) => {
-      const seg = segments[i];
-      const p = fetchWithRetry(
-        () => fetchMediaResource(seg, { signal, hookBase, timeoutMs: MV_SEGMENT_TIMEOUT_MS }),
-        { signal, retries: MV_SEGMENT_RETRIES }
-      );
-      // result is awaited below; swallow rejections on abort so they never surface as unhandled
-      p.catch(() => {});
-      pending.set(i, p);
-      ahead = i + 1;
-    };
-
-    for (let i = 0; i < segments.length; i++) {
-      while (ahead < segments.length && ahead < i + maxWindow && pending.size < maxWindow) {
-        startFetch(ahead);
-      }
-      let raw;
-      try {
-        raw = await pending.get(i);
-      } finally {
-        pending.delete(i);
-      }
-      throwIfAborted(signal);
-      const seg = segments[i];
-      const key = seg.key ? (keys.get(seg.key) || zeroKey) : zeroKey;
-      // The WASM fragment call mutates the input buffer in place; use a view of the Buffer so we
-      // avoid an extra full copy while still letting the raw buffer be freed right after writing.
-      const input = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
-      let clear;
-      if (seg.encrypted || seg.key) {
-        clear = wasm.decryptFragment(trackName, input, key, 0);
-        clear = Buffer.from(clear.buffer, clear.byteOffset, clear.byteLength);
-      } else {
-        clear = Buffer.from(input.buffer, input.byteOffset, input.byteLength);
-      }
-      await fh.write(clear);
-      totalBytes += clear.byteLength;
-      try { onProgress?.({ phase: 'segment', current: i + 1, total: segments.length, bytes: totalBytes }); } catch {}
+    // 1. media playlist
+    const playlist = await fetchWithRetry(
+      () => fetchPlaylistText(trackUrl, { signal: trackSignal, hookBase }),
+      { signal: trackSignal, retries: 1 }
+    );
+    const media = parseMvMedia(playlist.text, playlist.finalUrl);
+    const initRef = JSON.stringify(media.init);
+    if (media.segments.some((s) => JSON.stringify(s.init) !== initRef)) {
+      throw new Error('Changing initialization segments are not supported');
     }
+
+    // 2. PlayReady keys (deduplicated across concurrent video/audio tracks) -> license -> 16-byte key
+    const keys = new Map();
+    const keyUris = [...new Set(media.segments.map((s) => s.key).filter(Boolean))];
+    for (const uri of keyUris) {
+      let key = keyCache.get(uri);
+      if (!key) {
+        let inflight = keyInFlight.get(uri);
+        if (!inflight) {
+          // 换 Key 使用外部 signal（若存在），避免一条轨道异常误中断共享的换 Key，同时仍响应整体取消
+          inflight = obtainLicenseKey(uri, { wasm, hookBase, adamId, signal: signal || trackSignal })
+            .then((resolvedKey) => {
+              keyCache.set(uri, resolvedKey);
+              return resolvedKey;
+            })
+            .finally(() => {
+              if (keyInFlight.get(uri) === inflight) keyInFlight.delete(uri);
+            });
+          keyInFlight.set(uri, inflight);
+        }
+        key = await inflight;
+      }
+      keys.set(uri, key);
+    }
+    const zeroKey = new Uint8Array(16);
+
+    // 3. init segment -> clear init -> write
+    const initRaw = await fetchWithRetry(
+      () => fetchMediaResource(media.init, { signal: trackSignal, hookBase, timeoutMs: MV_SEGMENT_TIMEOUT_MS }),
+      { signal: trackSignal }
+    );
+    const clearInit = wasm.initTrack(trackName, initRaw, baseId);
+    const fh = await fs.promises.open(outPath, 'w');
+    let totalBytes = 0;
+    try {
+      await fh.write(Buffer.from(clearInit.buffer, clearInit.byteOffset, clearInit.byteLength));
+      totalBytes += clearInit.byteLength;
+
+      // 4. bounded concurrency (window = 2 * concurrency), in-order decrypt + write, fail-fast abort
+      const concurrency = opts.concurrency || mvSegConcurrency();
+      const maxWindow = Math.max(1, concurrency) * 2;
+      const segments = media.segments;
+      const pending = new Map(); // index -> Promise<Uint8Array>
+      let ahead = 0;
+      let firstSegmentErr = null;
+
+      const startFetch = (i) => {
+        const seg = segments[i];
+        const p = fetchWithRetry(
+          () => fetchMediaResource(seg, { signal: trackSignal, hookBase, timeoutMs: MV_SEGMENT_TIMEOUT_MS }),
+          { signal: trackSignal, retries: MV_SEGMENT_RETRIES }
+        );
+        // 任一分片重试耗尽彻底失败：立即 abort 子控制器掐断窗口内其余所有在途请求
+        p.catch((segErr) => {
+          if (!firstSegmentErr && !signal?.aborted) {
+            firstSegmentErr = segErr;
+          }
+          if (!trackAbort.signal.aborted) {
+            trackAbort.abort(segErr);
+          }
+        });
+        pending.set(i, p);
+        ahead = i + 1;
+      };
+
+      for (let i = 0; i < segments.length; i++) {
+        while (!trackSignal.aborted && ahead < segments.length && ahead < i + maxWindow && pending.size < maxWindow) {
+          startFetch(ahead);
+        }
+        if (firstSegmentErr) throw firstSegmentErr;
+        throwIfAborted(signal);
+        let raw;
+        try {
+          raw = await pending.get(i);
+        } catch (err) {
+          if (signal?.aborted) throw makeAbortError(signal.reason);
+          throw firstSegmentErr || err;
+        } finally {
+          pending.delete(i);
+        }
+        if (firstSegmentErr) throw firstSegmentErr;
+        throwIfAborted(signal);
+        const seg = segments[i];
+        const key = seg.key ? (keys.get(seg.key) || zeroKey) : zeroKey;
+        const input = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+        let clear;
+        if (seg.encrypted || seg.key) {
+          clear = wasm.decryptFragment(trackName, input, key, 0);
+          clear = Buffer.from(clear.buffer, clear.byteOffset, clear.byteLength);
+        } else {
+          clear = Buffer.from(input.buffer, input.byteOffset, input.byteLength);
+        }
+        await fh.write(clear);
+        totalBytes += clear.byteLength;
+        try { onProgress?.({ phase: 'segment', current: i + 1, total: segments.length, bytes: totalBytes }); } catch {}
+      }
+    } catch (err) {
+      if (!trackAbort.signal.aborted) trackAbort.abort(err);
+      throw err;
+    } finally {
+      try { await fh.close(); } catch {}
+      try { wasm.releaseTrack(trackName); } catch {}
+    }
+    return {
+      filePath: outPath,
+      bytes: totalBytes,
+      duration: media.duration,
+      segments: media.segments.length,
+      encrypted: media.encrypted
+    };
   } finally {
-    try { await fh.close(); } catch {}
-    try { wasm.releaseTrack(trackName); } catch {}
+    if (signal) {
+      try { signal.removeEventListener('abort', onExternalAbort); } catch {}
+    }
   }
-  return {
-    filePath: outPath,
-    bytes: totalBytes,
-    duration: media.duration,
-    segments: media.segments.length,
-    encrypted: media.encrypted
-  };
 }
 
 /* ==================== 7. Direct (unencrypted) video download ==================== */
@@ -1161,11 +1350,12 @@ function looksLikeImageFile(filePath) {
 /**
  * Probe an MP4 with ffprobe; returns exact `{ width, height, duration, videoCodec, audioCodec, size }`.
  */
-export async function probeMvMp4(filePath, { timeoutMs = 30000 } = {}) {
-  const { stdout } = await execFileAsync(
+export async function probeMvMp4(filePath, { timeoutMs = 30000, signal } = {}) {
+  throwIfAborted(signal);
+  const { stdout } = await execFileWithSignal(
     'ffprobe',
     ['-v', 'error', '-show_format', '-show_streams', '-of', 'json', filePath],
-    { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }
+    { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, signal }
   );
   const info = JSON.parse(stdout);
   const streams = Array.isArray(info.streams) ? info.streams : [];
@@ -1184,10 +1374,11 @@ export async function probeMvMp4(filePath, { timeoutMs = 30000 } = {}) {
 
 /**
  * Generate a Telegram-friendly JPEG thumbnail (<=320px wide, <200KB).
- * Returns the thumb path or null (never throws).
+ * Returns the thumb path or null (never throws unless aborted by signal).
  */
-export async function makeMvThumbnail({ outputPath, coverPath, thumbPath, timeoutMs = 20000 }) {
+export async function makeMvThumbnail({ outputPath, coverPath, thumbPath, timeoutMs = 20000, signal }) {
   if (!thumbPath) return null;
+  throwIfAborted(signal);
   const sizes = [
     'scale=320:-2',
     'scale=240:-2',
@@ -1196,18 +1387,23 @@ export async function makeMvThumbnail({ outputPath, coverPath, thumbPath, timeou
   const inputArgs = coverPath ? ['-i', coverPath] : ['-ss', '1', '-i', outputPath];
   // Try progressively smaller sizes if the first one exceeds 200KB.
   for (const vf of sizes) {
+    throwIfAborted(signal);
     try {
-      await execFileAsync('ffmpeg', [
+      await execFileWithSignal('ffmpeg', [
         '-y', '-v', 'error',
         ...inputArgs,
         '-frames:v', '1',
         '-vf', vf,
         '-q:v', '5',
         thumbPath
-      ], { timeout: timeoutMs });
+      ], { timeout: timeoutMs, signal });
       const st = await fs.promises.stat(thumbPath);
       if (st.size > 0 && st.size < 200 * 1024) return thumbPath;
-    } catch {
+    } catch (err) {
+      if (isAbortLikeError(err, signal)) {
+        try { await fs.promises.rm(thumbPath, { force: true }); } catch {}
+        throw makeAbortError(signal?.reason || err);
+      }
       // try next size
     }
   }
@@ -1260,6 +1456,7 @@ export async function muxMvToMp4(opts) {
     signal,
     timeoutMs = 180000
   } = opts || {};
+  throwIfAborted(signal);
   if (!outputPath) throw new Error('Missing outputPath');
   if (!directVideoPath && !videoPath) throw new Error('Missing videoPath');
   const isDirect = Boolean(directVideoPath);
@@ -1270,6 +1467,7 @@ export async function muxMvToMp4(opts) {
   const metaArgs = buildFfmpegMetadataArgs(meta);
 
   const runFfmpeg = async (withCover) => {
+    throwIfAborted(signal);
     const args = ['-y', '-v', 'error'];
     if (isDirect) {
       args.push('-i', directVideoPath);
@@ -1292,7 +1490,7 @@ export async function muxMvToMp4(opts) {
     args.push(...metaArgs);
     args.push('-movflags', '+faststart');
     args.push('-f', 'mp4', outputPath);
-    await execFileAsync('ffmpeg', args, {
+    await execFileWithSignal('ffmpeg', args, {
       timeout: timeoutMs,
       maxBuffer: 8 * 1024 * 1024,
       signal
@@ -1303,6 +1501,11 @@ export async function muxMvToMp4(opts) {
   try {
     await runFfmpeg(Boolean(coverForMux));
   } catch (err) {
+    // 外部 signal 已中止时必须立刻抛出 AbortError，绝不能误走无封面重试
+    if (isAbortLikeError(err, signal)) {
+      try { await fs.promises.rm(outputPath, { force: true }); } catch {}
+      throw makeAbortError(signal?.reason || err);
+    }
     if (coverForMux) {
       // Some container/codec combinations reject an attached_pic stream: retry without the cover once.
       console.warn(`[MV] mux with cover failed (${String(err.message || err).slice(0, 160)}), retrying without cover`);
@@ -1313,11 +1516,13 @@ export async function muxMvToMp4(opts) {
     }
   }
 
+  throwIfAborted(signal);
   // Validate the output with ffprobe
   let probe;
   try {
-    probe = await probeMvMp4(outputPath, { timeoutMs: 30000 });
+    probe = await probeMvMp4(outputPath, { timeoutMs: 30000, signal });
   } catch (err) {
+    if (isAbortLikeError(err, signal)) throw makeAbortError(signal?.reason || err);
     throw new Error(`MV mux output is not a valid MP4: ${err.message}`);
   }
   if (!probe.width || !probe.height) {
@@ -1326,13 +1531,16 @@ export async function muxMvToMp4(opts) {
 
   let finalThumb = null;
   if (makeThumb) {
+    throwIfAborted(signal);
     try {
       finalThumb = await makeMvThumbnail({
         outputPath,
         coverPath: hasCover ? coverPath : null,
-        thumbPath: thumbPath || `${outputPath}.thumb.jpg`
+        thumbPath: thumbPath || `${outputPath}.thumb.jpg`,
+        signal
       });
-    } catch {
+    } catch (err) {
+      if (isAbortLikeError(err, signal)) throw makeAbortError(signal?.reason || err);
       finalThumb = null;
     }
   }
@@ -1348,18 +1556,74 @@ export async function muxMvToMp4(opts) {
 
 /**
  * Fetch the MV master playlist through the local hook gateway (`/parse/mv/:adamId`).
+ * 保留上游 HTTP 状态码与标准 errorCode（451/429/503/504/502 等），供 cloud-service 原样透传。
  */
-async function fetchMvMasterFromHook(adamId, { hookBase, signal, timeoutMs = 30000 }) {
+async function fetchMvMasterFromHook(adamId, { hookBase, signal, timeoutMs = 30000, isEn = false }) {
   const base = String(hookBase || '').replace(/\/+$/, '');
-  const res = await fetch(`${base}/parse/mv/${encodeURIComponent(String(adamId))}`, {
-    headers: { 'User-Agent': MV_USER_AGENT },
-    signal: makeAbortSignal(signal, timeoutMs)
-  });
+  let res;
+  try {
+    res = await fetch(`${base}/parse/mv/${encodeURIComponent(String(adamId))}`, {
+      headers: { 'User-Agent': MV_USER_AGENT },
+      signal: makeAbortSignal(signal, timeoutMs)
+    });
+  } catch (fetchErr) {
+    if (signal?.aborted) throw makeAbortError(signal.reason);
+    if (fetchErr?.name === 'TimeoutError' || /timeout|ETIMEDOUT/i.test(String(fetchErr?.message || ''))) {
+      throw createMvHttpError(
+        isEn ? 'Request to Apple or resolver timed out, please try again later.' : '请求 Apple 或解析服务超时，请稍后重试',
+        { statusCode: 504, errorCode: 'UPSTREAM_TIMEOUT', cause: fetchErr }
+      );
+    }
+    throw createMvHttpError(
+      isEn ? `MV parse request failed: ${fetchErr.message}` : `MV 解析请求失败: ${fetchErr.message}`,
+      { statusCode: 502, errorCode: 'UPSTREAM_ERROR', cause: fetchErr }
+    );
+  }
   const raw = await readResponseLimited(res, MV_MAX_PLAYLIST_BYTES);
   let data;
   try { data = JSON.parse(raw.toString('utf8')); } catch { data = null; }
   if (!res.ok || !data || data.code !== 0 || !data.data) {
-    throw new Error(data?.msg || `MV parse failed: HTTP ${res.status}`);
+    const upstreamCode = String(data?.errorCode || '').trim();
+    const rawMsg = String(data?.msg || data?.error || '').trim();
+    if (res.status === 451 || upstreamCode === 'REGION_UNAVAILABLE') {
+      throw createMvHttpError(
+        isEn ? 'This item is not available in our Turkey storefront account.' : '我们当前土耳其区账号没有这个资源（仅在部分其他地区上架）',
+        { statusCode: 451, errorCode: 'REGION_UNAVAILABLE' }
+      );
+    }
+    if (res.status === 429 || upstreamCode === 'UPSTREAM_RATE_LIMITED') {
+      throw createMvHttpError(
+        isEn ? 'Apple API is temporarily rate-limiting requests, please try again later.' : 'Apple 接口触发临时限流，请稍后再试',
+        { statusCode: 429, errorCode: 'UPSTREAM_RATE_LIMITED' }
+      );
+    }
+    if (res.status === 503 || upstreamCode === 'SESSION_EXPIRED') {
+      throw createMvHttpError(
+        isEn ? 'Resolver account session or subscription error, please contact the site administrator.' : '解析账号会话或订阅异常，请联系站长检查',
+        { statusCode: 503, errorCode: 'SESSION_EXPIRED' }
+      );
+    }
+    if (res.status === 504 || upstreamCode === 'UPSTREAM_TIMEOUT') {
+      throw createMvHttpError(
+        isEn ? 'Request to Apple or resolver timed out, please try again later.' : '请求 Apple 或解析服务超时，请稍后重试',
+        { statusCode: 504, errorCode: 'UPSTREAM_TIMEOUT' }
+      );
+    }
+    if (res.status === 422 || upstreamCode === 'MEDIA_TYPE_MV') {
+      throw createMvHttpError(
+        rawMsg || `MV parse failed: HTTP ${res.status}`,
+        { statusCode: 422, errorCode: upstreamCode || 'UPSTREAM_ERROR' }
+      );
+    }
+    if (res.status === 400) {
+      throw createMvHttpError(
+        rawMsg || `MV parse failed: HTTP 400`,
+        { statusCode: 400, errorCode: upstreamCode || 'BAD_REQUEST' }
+      );
+    }
+    const statusCode = (res.status >= 400 && res.status < 600) ? res.status : 502;
+    const errorCode = upstreamCode || (statusCode === 500 ? 'TRANSFER_ERROR' : 'UPSTREAM_ERROR');
+    throw createMvHttpError(rawMsg || `MV parse failed: HTTP ${res.status}`, { statusCode, errorCode });
   }
   return data.data;
 }
@@ -1431,34 +1695,37 @@ export async function processMvDownload(opts = {}) {
     usedDirect = true;
     const directPath = path.join(workDir, 'direct.mp4');
     intermediateFiles.push(directPath);
-    await downloadDirectVideo(directUrl, directPath, { signal, hookBase });
-    const videoCodecs = (meta.directCodecs || meta.codecs || '');
-    const directSpec = meta.directSpec || (meta.height ? `${meta.height}p` : 'SD');
-    const result = await muxMvToMp4({
-      directVideoPath: directPath,
-      coverPath,
-      outputPath,
-      meta,
-      videoCodecs,
-      makeThumb,
-      thumbPath,
-      signal
-    });
-    await cleanupIntermediates();
-    return {
-      ...result,
-      spec: directSpec,
-      qualityTag: directSpec,
-      direct: true,
-      selected: null
-    };
+    try {
+      await downloadDirectVideo(directUrl, directPath, { signal, hookBase });
+      const videoCodecs = (meta.directCodecs || meta.codecs || '');
+      const directSpec = meta.directSpec || (meta.height ? `${meta.height}p` : 'SD');
+      const result = await muxMvToMp4({
+        directVideoPath: directPath,
+        coverPath,
+        outputPath,
+        meta,
+        videoCodecs,
+        makeThumb,
+        thumbPath,
+        signal
+      });
+      return {
+        ...result,
+        spec: directSpec,
+        qualityTag: directSpec,
+        direct: true,
+        selected: null
+      };
+    } finally {
+      await cleanupIntermediates();
+    }
   }
 
   // 1. master playlist
   let masterUrl = opts.masterUrl;
   let masterBody = opts.masterBody;
   if (!masterBody) {
-    const parsed = await fetchMvMasterFromHook(adamId, { hookBase, signal });
+    const parsed = await fetchMvMasterFromHook(adamId, { hookBase, signal, isEn: Boolean(opts.isEn) });
     masterUrl = parsed.masterUrl;
     masterBody = parsed.masterBody;
   }
@@ -1477,6 +1744,8 @@ export async function processMvDownload(opts = {}) {
   });
 
   // 3. download + decrypt track(s) with one isolated WASM session
+  //    音视频双轨各自持有独立的 WASM stream name ('video' / 'audio')，网络分片 I/O 并发拉流，
+  //    WASM 解密在 JS 单线程同步执行完全无竞态；任一轨道失败立即 abort 另一轨道。
   let wasm = null;
   const videoPath = path.join(workDir, 'video.fmp4');
   const hasSeparateAudio = Boolean(selected.audio && selected.audio.url);
@@ -1484,9 +1753,20 @@ export async function processMvDownload(opts = {}) {
   intermediateFiles.push(videoPath);
   if (audioPath) intermediateFiles.push(audioPath);
   const sharedKeys = keyCache || new Map();
+  const sharedKeyInFlight = new Map();
+  const pairAbort = new AbortController();
+  const onPairExternalAbort = () => pairAbort.abort(signal.reason || makeAbortError());
+  if (signal) {
+    if (signal.aborted) throw makeAbortError(signal.reason);
+    signal.addEventListener('abort', onPairExternalAbort, { once: true });
+  }
   try {
     wasm = await createMediaWasmSession({ wasmPath });
-    const videoInfo = await downloadAndDecryptMvTrack({
+    const runTrack = (trackOpts) => downloadAndDecryptMvTrack(trackOpts).catch((err) => {
+      if (!pairAbort.signal.aborted) pairAbort.abort(err);
+      throw err;
+    });
+    const videoPromise = runTrack({
       trackUrl: selected.video.url,
       trackName: 'video',
       baseId: 1,
@@ -1494,12 +1774,13 @@ export async function processMvDownload(opts = {}) {
       hookBase,
       adamId,
       wasm,
-      signal,
+      signal: pairAbort.signal,
       keyCache: sharedKeys,
+      keyInFlight: sharedKeyInFlight,
       onProgress: (info) => { try { onProgress?.({ track: 'video', ...info }); } catch {} }
     });
-    const audioInfo = hasSeparateAudio
-      ? await downloadAndDecryptMvTrack({
+    const audioPromise = hasSeparateAudio
+      ? runTrack({
           trackUrl: selected.audio.url,
           trackName: 'audio',
           baseId: 100,
@@ -1507,11 +1788,13 @@ export async function processMvDownload(opts = {}) {
           hookBase,
           adamId,
           wasm,
-          signal,
+          signal: pairAbort.signal,
           keyCache: sharedKeys,
+          keyInFlight: sharedKeyInFlight,
           onProgress: (info) => { try { onProgress?.({ track: 'audio', ...info }); } catch {} }
         })
-      : { duration: 0 };
+      : Promise.resolve({ duration: 0 });
+    const [videoInfo, audioInfo] = await Promise.all([videoPromise, audioPromise]);
 
     // 4. mux
     const result = await muxMvToMp4(hasSeparateAudio
@@ -1560,6 +1843,9 @@ export async function processMvDownload(opts = {}) {
     await cleanupIntermediates();
     throw err;
   } finally {
+    if (signal) {
+      try { signal.removeEventListener('abort', onPairExternalAbort); } catch {}
+    }
     try { wasm?.dispose(); } catch {}
     wasm = null;
   }

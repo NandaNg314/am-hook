@@ -7,6 +7,13 @@ import {
   noteChatRateLimit,
   isGroupChatId,
   _resetChatPacersForTest,
+  classifyTransferError,
+  formatSkippedTracksSummary,
+  buildAllFailedAlbumMessage,
+  isValidSearchQuery,
+  parseAppleMusicUrl,
+  sanitizeLocalName,
+  BotTaskQueue,
 } from '../tg-bot.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -414,4 +421,134 @@ test('红队回归: 超大 retryAfter 钳制防 setTimeout 32-bit 溢出，且 c
   maxInFlight = 0;
   await Promise.all([runOne('@ArchiveChan'), runOne(' @archivechan ')]);
   assert.equal(maxInFlight, 1, '不同大小写的同一 @channel 必须共享同一串行锁');
+});
+
+test('classifyTransferError: 统一错误契约精确分流，严禁把 500/502/超时/限流甩锅土区', () => {
+  const reg = classifyTransferError({ errorCode: 'REGION_UNAVAILABLE', error: 'no asset' }, 451);
+  assert.equal(reg.category, 'REGION_UNAVAILABLE');
+  assert.equal(reg.retryable, false);
+  assert.match(reg.userMessage(false), /土耳其区账号没有这个资源/);
+  assert.match(reg.userMessage(true), /Turkey storefront account/);
+
+  const mv = classifyTransferError({ errorCode: 'MEDIA_TYPE_MV', msg: 'mv' }, 422);
+  assert.equal(mv.category, 'MEDIA_TYPE_MV');
+  assert.equal(mv.retryable, false);
+  assert.match(mv.userMessage(false), /\/mv/);
+
+  const m4p = classifyTransferError({ errorCode: 'CLASSIC_M4P_ONLY' }, 422);
+  assert.equal(m4p.category, 'CLASSIC_M4P_ONLY');
+  assert.equal(m4p.retryable, false);
+
+  const rl = classifyTransferError({ errorCode: 'UPSTREAM_RATE_LIMITED' }, 429);
+  assert.equal(rl.category, 'UPSTREAM_RATE_LIMITED');
+  assert.match(rl.userMessage(false), /限流/);
+
+  const sess = classifyTransferError({ errorCode: 'SESSION_EXPIRED' }, 503);
+  assert.equal(sess.category, 'SESSION_EXPIRED');
+  assert.equal(sess.retryable, false);
+  assert.match(sess.userMessage(false), /会话异常/);
+
+  const to = classifyTransferError({ errorCode: 'UPSTREAM_TIMEOUT' }, 504);
+  assert.equal(to.category, 'UPSTREAM_TIMEOUT');
+  assert.match(to.userMessage(false), /超时/);
+
+  // 500 / 502 绝不能甩锅给土区无资源
+  const e500 = classifyTransferError({ error: 'internal decrypt crash' }, 500);
+  assert.equal(e500.category, 'OTHER');
+  assert.equal(e500.retryable, true);
+  assert.equal(e500.userMessage(false), 'internal decrypt crash');
+
+  const e502 = classifyTransferError({ msg: 'Bad Gateway' }, 502);
+  assert.equal(e502.category, 'OTHER');
+  assert.doesNotMatch(e502.userMessage(false), /土耳其区/);
+});
+
+test('formatSkippedTracksSummary & buildAllFailedAlbumMessage: 三分类拆分与全辑失败精准归因', () => {
+  const skipped = [
+    { track: { name: 'Song A' }, category: 'REGION_UNAVAILABLE', error: '我们当前土耳其区账号没有这个资源' },
+    { track: { name: 'Bonus Video' }, category: 'MEDIA_TYPE_MV', error: 'MV 视频，请发 /mv 单独下载' },
+    { track: { name: 'Song B' }, category: 'UPSTREAM_TIMEOUT', error: '请求超时，请稍后重试' },
+  ];
+  const summaryZh = formatSkippedTracksSummary(skipped, false);
+  assert.match(summaryZh, /🚫.*土耳其区账号无资源（1 首）/);
+  assert.match(summaryZh, /🎬.*专辑内附赠 MV 视频（1 首/);
+  assert.match(summaryZh, /⚠️.*下载\/系统错误（1 首）/);
+  assert.match(summaryZh, /请求超时/);
+
+  const allRegionMsg = buildAllFailedAlbumMessage([skipped[0]], '专辑', false);
+  assert.match(allRegionMsg, /土耳其区账号均未上架/);
+
+  const allSysMsg = buildAllFailedAlbumMessage([skipped[2]], '专辑', false);
+  assert.match(allSysMsg, /请求超时/);
+  assert.doesNotMatch(allSysMsg, /土耳其区账号均未上架/);
+});
+
+test('isValidSearchQuery & parseAppleMusicUrl & sanitizeLocalName: 中文单字搜索、歌单正则边界与视频扩展名保留', () => {
+  // 单字中文歌名允许，纯标点和单英文字母拒绝
+  assert.equal(isValidSearchQuery('晴'), true);
+  assert.equal(isValidSearchQuery('默'), true);
+  assert.equal(isValidSearchQuery('U2'), true);
+  assert.equal(isValidSearchQuery('a'), false);
+  assert.equal(isValidSearchQuery('。'), false);
+  assert.equal(isValidSearchQuery('!!!'), false);
+  assert.equal(isValidSearchQuery('/mv 晴'), false);
+  assert.equal(isValidSearchQuery('https://example.com'), false);
+
+  // 歌单正则必须要求域名边界或独立整行 pl.xxx
+  assert.deepEqual(
+    parseAppleMusicUrl('https://music.apple.com/us/playlist/top-100/pl.d25f5d1181894928af76c85c967f8f31'),
+    { type: 'playlist', storefront: 'us', playlistId: 'pl.d25f5d1181894928af76c85c967f8f31' }
+  );
+  assert.deepEqual(
+    parseAppleMusicUrl('pl.u-6mo4lZyUB123456'),
+    { type: 'playlist', storefront: 'hk', playlistId: 'pl.u-6mo4lZyUB123456' }
+  );
+  assert.equal(parseAppleMusicUrl('check impl.js please'), null);
+  assert.equal(parseAppleMusicUrl('my pl.txt file'), null);
+  assert.equal(parseAppleMusicUrl('hello pl.12345678 world'), null);
+
+  // sanitizeLocalName 保留 .mp4 / .m4v / .mov
+  const longBase = '周杰伦_'.repeat(50);
+  assert.ok(sanitizeLocalName(`${longBase}.mp4`, 60).endsWith('.mp4'));
+  assert.ok(sanitizeLocalName(`${longBase}.m4v`, 60).endsWith('.m4v'));
+  assert.ok(sanitizeLocalName(`${longBase}.mov`, 60).endsWith('.mov'));
+});
+
+test('BotTaskQueue: 默认并发 2 并行运行，队列位次更新非阻塞且不覆写已启动任务', async () => {
+  const notified = [];
+  const q = new BotTaskQueue(2, {
+    notifyFn: async (item, pos, _text, isUpdate) => {
+      await sleep(30);
+      notified.push({ name: item.meta.name, pos, isUpdate, stateAtEnd: item.state });
+    }
+  });
+
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const order = [];
+  const runTask = (name, type, ms) =>
+    q.enqueue({ chatId: 1, messageId: 10, type, name }, async () => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      order.push(`start:${name}`);
+      await sleep(ms);
+      inFlight--;
+      order.push(`end:${name}`);
+      return name;
+    });
+
+  const p1 = runTask('mv1', 'mv', 80);
+  const p2 = runTask('album1', 'album', 80);
+  const p3 = runTask('album2', 'album', 20);
+  const p4 = runTask('song1', 'song', 20); // 单曲应优先插队到 album2 前
+
+  const results = await Promise.all([p1, p2, p3, p4]);
+  assert.deepEqual(results, ['mv1', 'album1', 'album2', 'song1']);
+  assert.equal(maxInFlight, 2, '并发上限为 2 时前两个重任务应真正并行执行');
+  assert.ok(
+    order.indexOf('start:song1') < order.indexOf('start:album2'),
+    `单曲应优先于排队中的专辑启动，实际顺序: ${order.join(', ')}`
+  );
+  // 校验位次通知被发送时未阻塞任务启动
+  assert.ok(notified.length >= 1);
 });

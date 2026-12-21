@@ -1208,3 +1208,140 @@ export function saveTextFile(content, fileName, mime = 'text/plain;charset=utf-8
   if (!content || !content.trim()) return;
   saveBlob(new Blob([content], { type: mime }), fileName);
 }
+
+/**
+ * 统一解析接口错误格式化（与后端 Hiro / Rust / am-cloud 错误契约 100% 对齐）：
+ * 仅 451 / REGION_UNAVAILABLE 归因为土区账号无资源，绝不把 500/502/超时/限流甩锅给地区。
+ */
+export function formatParseError(httpStatus, data = null, { isMv = false } = {}) {
+  const t = (key, vars) => (globalThis.AmI18n ? globalThis.AmI18n.t(key, vars) : key);
+  const status = Number(httpStatus) || 0;
+  const code = String(data?.errorCode || '').trim().toUpperCase();
+  const rawMsg = String(data?.msg || data?.error || '').trim();
+
+  if (status === 451 || code === 'REGION_UNAVAILABLE') {
+    return t(isMv ? 'err.regionUnavailableMv' : 'err.regionUnavailable');
+  }
+  if (code === 'MEDIA_TYPE_MV') {
+    return t('err.mediaTypeMv');
+  }
+  if (code === 'CLASSIC_M4P_ONLY') {
+    return t('err.classicM4pOnly');
+  }
+  if (status === 429 || code === 'UPSTREAM_RATE_LIMITED') {
+    if (rawMsg && /配额|上限|quota/i.test(rawMsg)) return rawMsg;
+    return t('err.upstreamRateLimited');
+  }
+  if (code === 'SESSION_EXPIRED') {
+    return t('err.sessionExpired');
+  }
+  if (status === 504 || code === 'UPSTREAM_TIMEOUT') {
+    return t('err.upstreamTimeout');
+  }
+  if (rawMsg) {
+    const tagged = code ? `[${code}] ${rawMsg}` : rawMsg;
+    return status >= 400 ? t('err.parseHttp', { status, msg: tagged }) : tagged;
+  }
+  if (status >= 400) {
+    return t('song.parseFailedHttp', { status });
+  }
+  return t('song.parseFailed');
+}
+
+/**
+ * 按目标音质准确挑选最佳变体：
+ * - Hi-Res: 优先最高采样率与位深（24-bit / 192kHz > 96kHz > ...）
+ * - Lossless: 优先 ≤48kHz ALAC（高 bit_depth / 高 sample_rate），无则回退任意 ALAC
+ * - Atmos: 优先非 binaural/downmix 的最高码率 EC-3
+ * - AAC: 优先标准 AAC-LC (`mp4a.40.2`，排除 `he-` / HE-AAC `mp4a.40.5`) 最高码率
+ */
+export function selectBestVariant(variants, quality = 'Lossless') {
+  if (!Array.isArray(variants) || !variants.length) return null;
+  const isAlac = (v) => String(v.codecs || '').toLowerCase() === 'alac' || /alac/i.test(v.group_id || '');
+  const isAtmos = (v) => /ec-3/i.test(v.codecs || '') || /atmos/i.test(v.group_id || '');
+  const isAacLc = (v) => /mp4a\.40\.2\b/i.test(v.codecs || '') && !/he-/i.test(v.group_id || '');
+  const isAnyAac = (v) => /mp4a/i.test(v.codecs || '');
+  const bw = (v) => Number(v.bandwidth) || 0;
+  const sr = (v) => Number(v.sample_rate) || 0;
+  const bd = (v) => Number(v.bit_depth) || 0;
+  const subRank = (v) => (/binaural|downmix/i.test(v.group_id || '') ? 1 : 0);
+
+  const alacs = variants.filter(isAlac);
+  const sortAlacHiRes = (list) => list.slice().sort((a, b) => sr(b) - sr(a) || bd(b) - bd(a) || bw(b) - bw(a));
+  const standardLossless = sortAlacHiRes(alacs.filter((v) => sr(v) === 0 || sr(v) <= 48000))[0]
+    || sortAlacHiRes(alacs)[0];
+
+  if (quality === 'Hi-Res') {
+    return sortAlacHiRes(alacs)[0] || variants[0];
+  }
+  if (quality === 'Atmos') {
+    const atmos = variants
+      .filter(isAtmos)
+      .sort((a, b) => subRank(a) - subRank(b) || bw(b) - bw(a));
+    return atmos[0] || standardLossless || variants[0];
+  }
+  if (quality === 'AAC') {
+    const aacLc = variants
+      .filter(isAacLc)
+      .sort((a, b) => subRank(a) - subRank(b) || bw(b) - bw(a));
+    if (aacLc.length) return aacLc[0];
+    const anyAac = variants
+      .filter(isAnyAac)
+      .sort((a, b) => subRank(a) - subRank(b) || bw(b) - bw(a));
+    return anyAac[0] || variants[0];
+  }
+  return standardLossless || variants[0];
+}
+
+/** 可响应多个 AbortSignal（如页面卸载 + 批量取消）的延时函数 */
+export function sleepWithSignals(ms, ...signals) {
+  const active = signals.filter(Boolean);
+  return new Promise((resolve) => {
+    if (active.some((s) => s.aborted)) {
+      resolve(false);
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      cleanup();
+      resolve(false);
+    };
+    const cleanup = () => {
+      for (const s of active) s.removeEventListener('abort', onAbort);
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      resolve(true);
+    }, ms);
+    for (const s of active) s.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/** 构造绑定超时 + 多 AbortSignal 的临时 AbortController（兼容无 AbortSignal.any 的浏览器） */
+export function combineAbortSignals(timeoutMs, ...signals) {
+  const ctl = new AbortController();
+  const active = signals.filter(Boolean);
+  const cleanupListeners = [];
+  let timer = 0;
+  const finish = () => {
+    if (timer) { clearTimeout(timer); timer = 0; }
+    for (const off of cleanupListeners) off();
+    cleanupListeners.length = 0;
+  };
+  for (const s of active) {
+    if (s.aborted) {
+      ctl.abort(s.reason);
+      return { signal: ctl.signal, cleanup: finish };
+    }
+    const onAbort = () => { finish(); ctl.abort(s.reason); };
+    s.addEventListener('abort', onAbort, { once: true });
+    cleanupListeners.push(() => s.removeEventListener('abort', onAbort));
+  }
+  if (timeoutMs > 0) {
+    timer = setTimeout(() => {
+      finish();
+      ctl.abort(new DOMException('Timeout', 'TimeoutError'));
+    }, timeoutMs);
+  }
+  return { signal: ctl.signal, cleanup: finish };
+}

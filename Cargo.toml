@@ -33,7 +33,7 @@ lru = "0.12"
 tokio = { version = "1", features = ["test-util"] }
 
 [workspace]
-members = [".", "crates/temari", "crates/am-alac", "crates/am-mp4", "crates/am-wasm", "crates/am-flac-wasm", "crates/am-media", "crates/am-media-wasm"]
+members = [".", "crates/temari", "crates/am-alac", "crates/am-mp4", "crates/am-wasm", "crates/am-flac-wasm", "crates/am-media", "crates/am-media-wasm", "crates/cenc-tool"]
 
 # 解密是热点，debug 构建下也优化 temari，否则测试与本地调试会很慢
 [profile.dev.package.temari]

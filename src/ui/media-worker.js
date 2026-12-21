@@ -61,8 +61,8 @@ async function defrag(song, input, output, dir) {
     target.flush(); return result;
   } finally { source.close(); target?.close(); }
 }
-// Without OPFS (e.g. plain HTTP), the same code reads a Blob's bytes and returns a Blob.
-async function defragBlob(blob) {
+// Without OPFS (e.g. plain HTTP or Safari/iOS main-thread fallback), the same code reads a Blob's bytes and returns a Blob.
+async function defragBlob(blob, song = 1) {
   const bytes = new Uint8Array(await blob.arrayBuffer()), parts = [];
   let length = 0;
   const source = { getSize: () => bytes.length, read: (view, { at }) => { const part = bytes.subarray(at, at + view.length); view.set(part); return part.length; } };
@@ -70,7 +70,7 @@ async function defragBlob(blob) {
     if (at !== length) return -1;
     parts.push(view.slice()); length += view.length; return view.length;
   } };
-  withFiles(source, target, (i, o) => invoke('media_defrag', i, o, 1));
+  withFiles(source, target, (i, o) => invoke('media_defrag', i, o, song));
   return new Blob(parts, { type: blob.type });
 }
 
@@ -82,9 +82,9 @@ const methods = {
   fragment: (name, raw, key, mux, sequence) => invoke('media_fragment', name, raw, key, mux ? 1 : 0, sequence),
   muxInit: (video, audio, duration) => invoke('media_mux_init', video, audio, duration),
   release: name => { invoke('media_release', name); },
-  defrag: (input, output) => defrag(0, input, output),
+  defrag: (...args) => args[0] instanceof Blob ? defragBlob(args[0], 0) : defrag(0, ...args),
   // defragSong(blob) or defragSong(input, output, dir): the reference song layout.
-  defragSong: (...args) => args[0] instanceof Blob ? defragBlob(args[0]) : defrag(1, ...args),
+  defragSong: (...args) => args[0] instanceof Blob ? defragBlob(args[0], 1) : defrag(1, ...args),
 };
 self.onmessage = async ({ data: { id, method, args } }) => {
   try {

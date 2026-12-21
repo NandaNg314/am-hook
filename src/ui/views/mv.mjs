@@ -4,6 +4,7 @@
 import { parseMaster, recommendedAudio, decodeMvSlug, mvTrackSpec, buildMvFileName } from '/assets/mv/hls.mjs';
 import { fetchMaster, Playback, DirectPlayback, downloadMV, downloadDirect, mime, collectGarbage } from '/assets/mv/engine.mjs';
 import { normalizeArtistName, isChineseArtistAlias, isChineseGenre, toSimplified } from './actions.mjs';
+import { formatParseError } from './local-download.mjs';
 const { t } = AmI18n;
 
 export const bodyClass = 'mv-body';
@@ -41,6 +42,7 @@ export function mount({ root, url, signal, player: music, onLangChange }) {
   let statusKey = 'mv.loading', statusVars, title = fallbackSlugTitle(), artist = '', busy = false;
   let mvExtraMeta = { date: '', genre: '', coverUrl: '' };
   let cloudCopyTimer = null;
+  let lastError = null;
   // 状态点颜色：进行中闪烁，完成为绿色，失败为红色
   const STATES = { 'mv.loading': 'loading', 'mv.license': 'busy', 'mv.buffering': 'busy', 'mv.downloading': 'busy', 'mv.defrag': 'busy', 'mv.cloudWorking': 'busy',
     'mv.ready': 'idle', 'mv.playing': 'ok', 'mv.pressPlay': 'ok', 'mv.complete': 'ok', 'mv.cloudComplete': 'ok', 'mv.failed': 'error' };
@@ -48,7 +50,17 @@ export function mount({ root, url, signal, player: music, onLangChange }) {
     statusKey = key; statusVars = vars; $('status').textContent = t(key, vars);
     $('feedback').dataset.state = STATES[key] || 'idle';
   }
-  function error(e) { $('error').textContent = e.message; $('error').hidden = false; $('feedback').dataset.state = 'error'; }
+  function formatMvError(e) {
+    if (!e) return t('mv.failed');
+    if (e.errorCode === 'NO_MSE') return t('mv.noMsePreview');
+    if (e.errorCode === 'CODEC_UNSUPPORTED') return t('mv.codecUnsupported');
+    if (e.httpStatus || e.errorCode) {
+      return formatParseError(e.httpStatus || 0, { errorCode: e.errorCode, msg: e.rawMsg || e.message }, { isMv: true });
+    }
+    return e.message || t('mv.failed');
+  }
+  function error(e) { lastError = e; $('error').textContent = formatMvError(e); $('error').hidden = false; $('feedback').dataset.state = 'error'; }
+  function clearError() { lastError = null; $('error').hidden = true; }
   function controls() {
     $('play').disabled = !master || busy;
     $('download').disabled = !master || busy;
@@ -403,13 +415,13 @@ export function mount({ root, url, signal, player: music, onLangChange }) {
   }
   $('play').onclick = async () => {
     if (post) {
-      stopPlayback(); $('error').hidden = true;
+      stopPlayback(); clearError();
       const session = new DirectPlayback($('video'), key => { if (!downloadController) status(`mv.${key}`); },
         e => { if (playback === session) playback = null; error(e); controls(); });
       playback = session; controls(); session.start(selectedVideo.url);
       return;
     }
-    stopPlayback(); $('error').hidden = true; busy = true; controls(); status('mv.license');
+    stopPlayback(); clearError(); busy = true; controls(); status('mv.license');
     const session = new Playback($('video'), key => { if (!downloadController) status(`mv.${key}`); }, error);
     playback = session;
     try { await session.start(id, selectedVideo, selectedAudio, master.captions); }
@@ -417,7 +429,7 @@ export function mount({ root, url, signal, player: music, onLangChange }) {
     finally { busy = false; controls(); }
   };
   $('download').onclick = async () => {
-    stopPlayback(); $('error').hidden = true; busy = true; controls(); status('mv.license');
+    stopPlayback(); clearError(); busy = true; controls(); status('mv.license');
     downloadController = new AbortController();
     if (resultUrl) URL.revokeObjectURL(resultUrl); await result?.dispose(); result = null; resultUrl = null; $('save').hidden = true;
     $('progress').value = 0; $('progress').hidden = false;
@@ -451,7 +463,7 @@ export function mount({ root, url, signal, player: music, onLangChange }) {
   if ($('cloud-transfer')) {
     $('cloud-transfer').onclick = async () => {
       if (!selectedVideo) return;
-      stopPlayback(); $('error').hidden = true; busy = true; controls();
+      stopPlayback(); clearError(); busy = true; controls();
       if ($('cloud-result')) $('cloud-result').hidden = true;
       $('save').hidden = true;
       $('progress').removeAttribute('value'); $('progress').hidden = false;
@@ -502,7 +514,11 @@ export function mount({ root, url, signal, player: music, onLangChange }) {
         });
         const data = await resp.json().catch(() => ({}));
         if (!resp.ok || data.status !== 'ok' || !data.data?.downloadPage) {
-          throw new Error(data.error || `HTTP ${resp.status}`);
+          const err = new Error(data.error || data.msg || `HTTP ${resp.status}`);
+          err.httpStatus = resp.status;
+          err.errorCode = data.errorCode || '';
+          err.rawMsg = data.error || data.msg || '';
+          throw err;
         }
         const info = data.data;
         const sizeMb = info.size ? `${(info.size / 1048576).toFixed(1)} MB` : '';
@@ -541,13 +557,15 @@ export function mount({ root, url, signal, player: music, onLangChange }) {
   music.onChange((current, playing) => { if (playing) $('video').pause(); });
   $('screen-play').onclick = () => $('play').click();
   $('cancel').onclick =() => { downloadController?.abort(); stopPlayback(); status('mv.cancelled'); };
-  // 离开页面或关闭标签页：停止播放、取消下载并清理临时文件
+  // 离开 SPA 视图或关闭/刷新标签页时停止播放、取消下载并清理临时文件
+  // 不监听 pagehide：手机端切后台或触发系统下载确认框时会误触发 pagehide 杀掉正在进行的下载
   function cleanup() { clearTimeout(cloudCopyTimer); downloadController?.abort(); stopPlayback(); if (resultUrl) URL.revokeObjectURL(resultUrl); result?.dispose(); result = null; resultUrl = null; }
   signal.addEventListener('abort', cleanup, { once: true });
-  addEventListener('pagehide', cleanup, { signal });
+  addEventListener('beforeunload', cleanup, { signal });
   // 切换语言：标题等由 amp-api 按语言返回，重新获取
   onLangChange(() => {
     renderTracks(); status(statusKey, statusVars);
+    if (lastError && !$('error').hidden) $('error').textContent = formatMvError(lastError);
     if (id) {
       metaLoaded = false;
       if (!metaLoaded && !artist) title = fallbackSlugTitle();

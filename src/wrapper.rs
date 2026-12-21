@@ -20,9 +20,10 @@ use crate::state::Config;
 const RATE_WINDOW: Duration = Duration::from_secs(1);
 /// 排队等待超过这个时长才在请求日志里记一笔 `QUEUED ...`
 pub const QUEUED_MIN: Duration = Duration::from_millis(10);
-/// 已发出但没有正常结束（超时、读响应出错、客户端断开使请求被取消）的请求，wrapper-lite 上可能仍在处理：
-/// 并发名额再保留这么久才归还，免得 wrapper-lite 实际的并发超过 `--wrapper-concurrency`
-const ABANDONED_HOLD: Duration = Duration::from_secs(30);
+/// 已发出但没有正常结束（提前取消、短超时或读响应出错）的请求，上游可能仍在短时间收尾：
+/// 并发名额按请求发起时刻起最多保留这么久才归还，既防止客户端频繁 cancel 打爆上游，
+/// 又避免 15s 超时后再额外固锁 30s 造成槽位耗尽。
+const ABANDONED_HOLD: Duration = Duration::from_secs(5);
 
 /// 规范化 `Authorization` 取值：空值表示不发送；只有 token 时补上 `Bearer `，已带认证方案（含空白）时原样使用
 pub fn normalize_authorization(raw: &str) -> Result<Option<String>, String> {
@@ -63,13 +64,19 @@ pub struct Wrapper {
 impl Wrapper {
     /// `config.wrapper_auth` 应已经过 [`normalize_authorization`]
     pub fn new(config: &Config) -> Self {
-        // 每个请求使用新连接、不保留空闲连接：wrapper-lite 常经 QEMU 用户态网络转发端口，
-        // 空闲的转发连接可能被静默丢弃，复用时请求会一直挂到超时；本机建立连接的开销可以忽略
+        // 本机 loopback 通信（Hiro / wrapper-lite）：启用有界 HTTP/1.1 连接池与空闲回收，
+        // 降低高频 /m3u8、/key 请求的建连开销，同时限制空闲时长避免复用过期半开连接。
+        let pool_idle = if config.wrapper_concurrency == 0 {
+            16
+        } else {
+            config.wrapper_concurrency.clamp(4, 32)
+        };
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(30))
             .tcp_nodelay(true)
-            .pool_max_idle_per_host(0)
+            .pool_max_idle_per_host(pool_idle)
+            .pool_idle_timeout(Duration::from_secs(30))
             .http1_only()
             .no_gzip()
             .no_brotli()
@@ -123,15 +130,15 @@ impl Wrapper {
         if let Some(rate) = &self.rate {
             rate.acquire().await;
         }
-        // 被取消时 slot 随 future 一起丢弃，按未正常结束处理
+        // 被取消时 slot 随 future 一起丢弃，按未正常结束处理（自发起时刻起最多保留 abandoned_hold）
         let slot = Slot {
             permit,
             held: self.held.clone(),
-            hold: self.abandoned_hold,
+            release_at: Instant::now() + self.abandoned_hold,
         };
         let result = read_reply(request).await;
-        // 连接没建立时 wrapper-lite 没收到请求，名额可以马上归还
-        if result.as_ref().map_or_else(reqwest::Error::is_connect, |_| true) {
+        // 连接没建立或构造失败时上游没收到请求，名额可以马上归还
+        if result.as_ref().map_or_else(|e| e.is_connect() || e.is_builder(), |_| true) {
             slot.release();
         }
         result
@@ -202,11 +209,12 @@ async fn read_reply(request: RequestBuilder) -> Result<Reply, reqwest::Error> {
 }
 
 /// 已发出请求占用的并发名额：[`Slot::release`] 立即归还；未调用就被丢弃（请求出错或被取消）时
-/// 由后台任务再保留 `hold` 后归还，期间计入 `held`
+/// 若尚未到达 `release_at`（发起时刻 + `abandoned_hold`），则由后台任务保留至 `release_at` 后归还，期间计入 `held`；
+/// 若请求已运行超过 `abandoned_hold`（如 15s 超时），则立即归还不再固锁。
 struct Slot {
     permit: Option<OwnedSemaphorePermit>,
     held: Arc<AtomicUsize>,
-    hold: Duration,
+    release_at: Instant,
 }
 
 impl Slot {
@@ -218,11 +226,16 @@ impl Slot {
 impl Drop for Slot {
     fn drop(&mut self) {
         let Some(permit) = self.permit.take() else { return };
+        let now = Instant::now();
+        if now >= self.release_at {
+            drop(permit);
+            return;
+        }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
-        let (held, hold) = (self.held.clone(), self.hold);
+        let (held, release_at) = (self.held.clone(), self.release_at);
         held.fetch_add(1, Ordering::Relaxed);
         runtime.spawn(async move {
-            tokio::time::sleep(hold).await;
+            tokio::time::sleep_until(release_at).await;
             held.fetch_sub(1, Ordering::Relaxed);
             drop(permit);
         });
@@ -438,6 +451,15 @@ mod tests {
         wrapper.send(wrapper.get("/status")).await.unwrap();
         assert!(start.elapsed() < hold / 2, "connect failure released the permit at once");
         assert_eq!(wrapper.held_permits(), 0);
+
+        // 请求本身已运行超过 abandoned_hold 才超时：立即归还名额，不再额外固锁
+        wrapper.abandoned_hold = Duration::from_millis(40);
+        let error = wrapper.send(wrapper.get("/slow").timeout(Duration::from_millis(90))).await.err().unwrap();
+        assert!(error.is_timeout());
+        assert_eq!(wrapper.held_permits(), 0, "timeout past abandoned_hold must release permit immediately");
+        let start = Instant::now();
+        wrapper.send(wrapper.get("/status")).await.unwrap();
+        assert!(start.elapsed() < Duration::from_millis(40));
     }
 
     #[tokio::test]

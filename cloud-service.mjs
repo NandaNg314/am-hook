@@ -69,13 +69,321 @@ try {
 
 const PORT = process.env.CLOUD_PORT || 31409;
 const HOST = process.env.CLOUD_HOST || '127.0.0.1';
-const HOOK_BASE = process.env.HOOK_BASE || 'http://127.0.0.1:31408';
-const WRAPPER_BASE = process.env.WRAPPER_BASE || 'http://127.0.0.1:12340';
+const getHookBase = () => (process.env.HOOK_BASE || 'http://127.0.0.1:31408').replace(/\/+$/, '');
+const getWrapperBase = () => (process.env.WRAPPER_BASE || 'http://127.0.0.1:12340').replace(/\/+$/, '');
 
-// CENC/M4P 老歌 webplayback 回退解密链：ffmpeg 拉加密 fMP4 -> Widevine 换 Key -> cenc-tool 解密
-const WV_PY = process.env.WV_PY || '/home/ubuntu/am-hook/tools/wv_env/bin/python';
-const WV_KEY_SCRIPT = process.env.WV_KEY_SCRIPT || '/home/ubuntu/am-hook/tools/wv/get_wv_key.py';
-const CENC_TOOL_PATH = process.env.CENC_TOOL_PATH || '/home/ubuntu/am-hook/target/release/cenc-tool';
+// CENC/M4P 老歌 webplayback 回退解密链：HLS 重组加密 fMP4 -> Widevine 换 Key -> cenc-tool 解密
+const getWvPy = () => process.env.WV_PY || '/home/ubuntu/am-hook/tools/wv_env/bin/python';
+const getWvKeyScript = () => process.env.WV_KEY_SCRIPT || '/home/ubuntu/am-hook/tools/wv/get_wv_key.py';
+const getCencToolPath = () => process.env.CENC_TOOL_PATH || '/home/ubuntu/am-hook/target/release/cenc-tool';
+
+/* ==================== 统一结构化错误与子进程取消工具 ==================== */
+
+/**
+ * 构造携带 HTTP 状态码与标准 errorCode 的服务错误对象，避免所有错误被打平为 500。
+ */
+function createServiceError(message, { statusCode = 500, errorCode = 'TRANSFER_ERROR', cause } = {}) {
+  const err = new Error(message || 'Transfer error', cause !== undefined ? { cause } : undefined);
+  err.statusCode = statusCode;
+  err.errorCode = errorCode;
+  return err;
+}
+
+/** 统一中英双语标准错误文案（与其他服务/前端 100% 对齐） */
+function standardErrorMessage(errorCode, isEn = false, fallback = '') {
+  switch (errorCode) {
+    case 'REGION_UNAVAILABLE':
+      return isEn
+        ? 'This item is not available in our Turkey storefront account.'
+        : '我们当前土耳其区账号没有这个资源（仅在部分其他地区上架）';
+    case 'MEDIA_TYPE_MV':
+      return isEn
+        ? 'This item is a Music Video; download it via the MV page or /mv.'
+        : '该条目是 MV 视频（非音频），请使用 MV 页面或 /mv 单独下载';
+    case 'UPSTREAM_RATE_LIMITED':
+      return isEn
+        ? 'Apple API is temporarily rate-limiting requests, please try again later.'
+        : 'Apple 接口触发临时限流，请稍后再试';
+    case 'SESSION_EXPIRED':
+      return isEn
+        ? 'Resolver account session or subscription error, please contact the site administrator.'
+        : '解析账号会话或订阅异常，请联系站长检查';
+    case 'UPSTREAM_TIMEOUT':
+      return isEn
+        ? 'Request to Apple or resolver timed out, please try again later.'
+        : '请求 Apple 或解析服务超时，请稍后重试';
+    default:
+      return fallback || (isEn ? 'Transfer failed' : '转存失败');
+  }
+}
+
+/** 判断 URL 是否指向视频多轨流（专辑附赠 MV 混入 webplayback 音频回退） */
+function isMvWebplaybackUrl(url) {
+  return /(?:^|[?&/])aec=(?:HD|4K|SD)(?:[&#/\s]|$)/i.test(String(url || ''));
+}
+
+/** 判断是否为瞬时流中断/连接重置（非客户端主动 abort 时适合自动重试一次） */
+function isTransientStreamError(err) {
+  if (!err) return false;
+  const hay = [
+    err.message,
+    err.code,
+    err.name,
+    err.cause?.message,
+    err.cause?.code,
+    err.cause?.name
+  ].filter(Boolean).join(' ');
+  return /terminated|ECONNRESET|UND_ERR_SOCKET|socket hang up|other side closed/i.test(hay);
+}
+
+function isTimeoutError(err) {
+  if (!err) return false;
+  const hay = [err.name, err.code, err.message, err.cause?.code, err.cause?.message].filter(Boolean).join(' ');
+  return err.name === 'TimeoutError' || err.code === 'ETIMEDOUT' || /timed?\s?out|ETIMEDOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT/i.test(hay);
+}
+
+function makeAbortError(reason) {
+  if (reason instanceof Error) {
+    if (reason.name !== 'AbortError') {
+      const wrapped = new Error(reason.message || 'Aborted', { cause: reason });
+      wrapped.name = 'AbortError';
+      wrapped.code = 'ABORT_ERR';
+      return wrapped;
+    }
+    return reason;
+  }
+  const err = new Error(reason ? String(reason) : 'Aborted');
+  err.name = 'AbortError';
+  err.code = 'ABORT_ERR';
+  return err;
+}
+
+function isAbortLikeError(err, signal) {
+  if (signal?.aborted) return true;
+  if (!err) return false;
+  return err.name === 'AbortError' || err.code === 'ABORT_ERR';
+}
+
+function combineAbortSignals(signal, timeoutMs) {
+  const t = AbortSignal.timeout(timeoutMs);
+  if (!signal) return t;
+  if (signal.aborted) return signal;
+  return AbortSignal.any([signal, t]);
+}
+
+function sleepWithSignal(ms, signal) {
+  if (signal?.aborted) return Promise.reject(makeAbortError(signal.reason));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(makeAbortError(signal.reason));
+    };
+    const timer = setTimeout(() => {
+      if (signal) {
+        try { signal.removeEventListener('abort', onAbort); } catch {}
+      }
+      resolve();
+    }, ms);
+    timer.unref?.();
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * 执行外部子进程（python / cenc-tool / ffmpeg / ffprobe），
+ * 支持外部 AbortSignal 与超时先 SIGTERM、1.5s 后兜底 SIGKILL 防止僵尸进程残留。
+ */
+function execFileWithSignal(cmd, args, { timeout = 30000, maxBuffer = 8 * 1024 * 1024, signal } = {}) {
+  if (signal?.aborted) {
+    return Promise.reject(makeAbortError(signal.reason));
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timedOut = false;
+    let aborted = false;
+    let timeoutTimer = null;
+    let killTimer = null;
+    let child = null;
+
+    const cleanup = () => {
+      if (timeoutTimer) { clearTimeout(timeoutTimer); timeoutTimer = null; }
+      if (killTimer) { clearTimeout(killTimer); killTimer = null; }
+      if (signal && onAbort) {
+        try { signal.removeEventListener('abort', onAbort); } catch {}
+      }
+    };
+
+    const terminateChild = () => {
+      if (!child || child.exitCode !== null || child.signalCode !== null) return;
+      try { child.kill('SIGTERM'); } catch {}
+      if (!killTimer) {
+        killTimer = setTimeout(() => {
+          if (child && child.exitCode === null && child.signalCode === null) {
+            try { child.kill('SIGKILL'); } catch {}
+          }
+        }, 1500);
+        killTimer.unref?.();
+      }
+    };
+
+    const onAbort = () => {
+      aborted = true;
+      terminateChild();
+      if (!settled) {
+        settled = true;
+        cleanup();
+        reject(makeAbortError(signal.reason));
+      }
+    };
+
+    child = execFile(cmd, args, { timeout: 0, maxBuffer }, (err, stdout, stderr) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (aborted || signal?.aborted) {
+        reject(makeAbortError(signal?.reason));
+        return;
+      }
+      if (timedOut) {
+        const tErr = new Error(`${cmd} timed out after ${timeout}ms`);
+        tErr.code = 'ETIMEDOUT';
+        tErr.killed = true;
+        tErr.stderr = stderr;
+        reject(tErr);
+        return;
+      }
+      if (err) {
+        if (stderr && !err.stderr) err.stderr = stderr;
+        reject(err);
+        return;
+      }
+      resolve({ stdout, stderr });
+    });
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    if (timeout > 0) {
+      timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        terminateChild();
+      }, timeout);
+      timeoutTimer.unref?.();
+    }
+  });
+}
+
+/** 根据上游状态码与标准 errorCode 归一化构造服务错误 */
+function classifyUpstreamResponseError({ status = 0, errorCode = '', msg = '', isEn = false, defaultMsg = '' } = {}) {
+  const code = String(errorCode || '').trim();
+  const rawMsg = String(msg || '').trim();
+  if (status === 451 || code === 'REGION_UNAVAILABLE') {
+    return createServiceError(standardErrorMessage('REGION_UNAVAILABLE', isEn), {
+      statusCode: 451,
+      errorCode: 'REGION_UNAVAILABLE'
+    });
+  }
+  if (code === 'MEDIA_TYPE_MV') {
+    return createServiceError(standardErrorMessage('MEDIA_TYPE_MV', isEn), {
+      statusCode: 422,
+      errorCode: 'MEDIA_TYPE_MV'
+    });
+  }
+  if (status === 429 || code === 'UPSTREAM_RATE_LIMITED') {
+    return createServiceError(standardErrorMessage('UPSTREAM_RATE_LIMITED', isEn), {
+      statusCode: 429,
+      errorCode: 'UPSTREAM_RATE_LIMITED'
+    });
+  }
+  if (status === 503 || code === 'SESSION_EXPIRED') {
+    return createServiceError(standardErrorMessage('SESSION_EXPIRED', isEn), {
+      statusCode: 503,
+      errorCode: 'SESSION_EXPIRED'
+    });
+  }
+  if (status === 504 || code === 'UPSTREAM_TIMEOUT') {
+    return createServiceError(standardErrorMessage('UPSTREAM_TIMEOUT', isEn), {
+      statusCode: 504,
+      errorCode: 'UPSTREAM_TIMEOUT'
+    });
+  }
+  if (status === 400) {
+    return createServiceError(rawMsg || defaultMsg || 'Bad request', {
+      statusCode: 400,
+      errorCode: code || 'BAD_REQUEST'
+    });
+  }
+  if (code === 'DECRYPT_ERROR') {
+    return createServiceError(rawMsg || defaultMsg || (isEn ? 'Decryption failed' : '解密失败'), {
+      statusCode: 500,
+      errorCode: 'DECRYPT_ERROR'
+    });
+  }
+  if (status === 502 || code === 'UPSTREAM_ERROR') {
+    return createServiceError(rawMsg || defaultMsg || (isEn ? 'Upstream service error (HTTP 502)' : '上游服务错误 (HTTP 502)'), {
+      statusCode: 502,
+      errorCode: 'UPSTREAM_ERROR'
+    });
+  }
+  const normalizedStatus = (status >= 400 && status < 500) ? status : 502;
+  return createServiceError(
+    rawMsg || defaultMsg || (isEn ? `Upstream error (HTTP ${status || 502})` : `上游解析失败 (HTTP ${status || 502})`),
+    { statusCode: normalizedStatus, errorCode: code || 'UPSTREAM_ERROR' }
+  );
+}
+
+/** 统一 HTTP JSON 错误收口：按 err.statusCode / err.errorCode 精确返回，不再打平为 500 */
+function sendStructuredError(res, err, { isEn = false, logPrefix = '[Cloud-Transfer]', defaultErrorCode = 'TRANSFER_ERROR' } = {}) {
+  const rawMsg = err?.message || String(err || 'Unknown error');
+  let statusCode = Number.isInteger(err?.statusCode) && err.statusCode >= 400 && err.statusCode <= 599
+    ? err.statusCode
+    : 0;
+  let errorCode = typeof err?.errorCode === 'string' && err.errorCode.trim()
+    ? err.errorCode.trim()
+    : '';
+
+  if (!statusCode) {
+    if (errorCode === 'REGION_UNAVAILABLE') statusCode = 451;
+    else if (errorCode === 'MEDIA_TYPE_MV') statusCode = 422;
+    else if (errorCode === 'UPSTREAM_RATE_LIMITED') statusCode = 429;
+    else if (errorCode === 'SESSION_EXPIRED') statusCode = 503;
+    else if (errorCode === 'UPSTREAM_TIMEOUT' || isTimeoutError(err)) {
+      statusCode = 504;
+      errorCode = errorCode || 'UPSTREAM_TIMEOUT';
+    } else if (errorCode === 'UPSTREAM_ERROR') {
+      statusCode = 502;
+    } else {
+      statusCode = 500;
+    }
+  }
+  if (!errorCode) {
+    if (statusCode === 451) errorCode = 'REGION_UNAVAILABLE';
+    else if (statusCode === 422) errorCode = 'MEDIA_TYPE_MV';
+    else if (statusCode === 429) errorCode = 'UPSTREAM_RATE_LIMITED';
+    else if (statusCode === 503) errorCode = 'SESSION_EXPIRED';
+    else if (statusCode === 504) errorCode = 'UPSTREAM_TIMEOUT';
+    else if (statusCode === 502) errorCode = 'UPSTREAM_ERROR';
+    else if (statusCode === 400) errorCode = 'BAD_REQUEST';
+    else errorCode = defaultErrorCode;
+  }
+
+  let userErr = rawMsg;
+  if (
+    errorCode === 'REGION_UNAVAILABLE' ||
+    errorCode === 'MEDIA_TYPE_MV' ||
+    errorCode === 'UPSTREAM_RATE_LIMITED' ||
+    errorCode === 'SESSION_EXPIRED' ||
+    errorCode === 'UPSTREAM_TIMEOUT'
+  ) {
+    userErr = standardErrorMessage(errorCode, isEn, rawMsg);
+  }
+
+  console.error(`${logPrefix} 错误 [${statusCode}/${errorCode}]:`, rawMsg);
+  if (!res.writableEnded) {
+    res.writeHead(statusCode, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ status: 'error', error: userErr, errorCode }));
+  }
+}
 
 // 繁简字转换字典 (OpenCC 词表)
 let t2sMap = {};
@@ -519,27 +827,78 @@ async function packZipFolder(sourceDir, outputZipPath, fileList = null) {
   await writeStoredZipFile(sourceDir, outputZipPath, fileList);
 }
 
-// Gofile 服务器缓存 (缓存 5 分钟)
-let cachedServer = null;
+// Gofile 服务器池缓存（5 分钟）与故障节点黑名单（5 分钟冷却，避免重试反复命中同一坏节点）
+const GOFILE_SERVER_CACHE_TTL_MS = 5 * 60 * 1000;
+const GOFILE_BLACKLIST_TTL_MS = 5 * 60 * 1000;
+const GOFILE_FALLBACK_SERVERS = ['store1', 'store2', 'store3', 'store4', 'store5'];
+let cachedServers = [];
 let serverExpiresAt = 0;
+let gofileServerCursor = 0;
+const gofileServerBlacklist = new Map(); // serverName -> expiresAt
 
-async function getGofileServer() {
+function pruneGofileBlacklist(now = Date.now()) {
+  for (const [name, exp] of gofileServerBlacklist.entries()) {
+    if (now >= exp) gofileServerBlacklist.delete(name);
+  }
+}
+
+function markGofileServerFailed(serverName, now = Date.now()) {
+  if (!serverName || serverName === 'custom') return;
+  gofileServerBlacklist.set(String(serverName), now + GOFILE_BLACKLIST_TTL_MS);
+}
+
+function _resetGofileServerState() {
+  cachedServers = [];
+  serverExpiresAt = 0;
+  gofileServerCursor = 0;
+  gofileServerBlacklist.clear();
+}
+
+async function getGofileServer({ exclude = [], signal = null, forceRefresh = false } = {}) {
+  if (signal?.aborted) throw makeAbortError(signal.reason);
   const now = Date.now();
-  if (cachedServer && now < serverExpiresAt) {
-    return cachedServer;
+  pruneGofileBlacklist(now);
+
+  const blocked = new Set(exclude.filter(Boolean));
+  for (const [name, exp] of gofileServerBlacklist.entries()) {
+    if (now < exp) blocked.add(name);
   }
-  try {
-    const res = await fetch('https://api.gofile.io/servers', { signal: AbortSignal.timeout(6000) });
-    const json = await res.json();
-    if (json.status === 'ok' && json.data && json.data.servers && json.data.servers.length) {
-      cachedServer = json.data.servers[0].name;
-      serverExpiresAt = now + 5 * 60 * 1000;
-      return cachedServer;
+
+  const hasHealthyCached = cachedServers.some((name) => !blocked.has(name));
+  if (forceRefresh || now >= serverExpiresAt || !hasHealthyCached) {
+    try {
+      const apiUrl = process.env.GOFILE_SERVERS_API || 'https://api.gofile.io/servers';
+      const res = await fetch(apiUrl, { signal: combineAbortSignals(signal, 6000) });
+      const json = await res.json();
+      if (json.status === 'ok' && json.data && Array.isArray(json.data.servers) && json.data.servers.length) {
+        const names = [...new Set(json.data.servers.map((s) => s?.name).filter(Boolean))];
+        if (names.length) {
+          cachedServers = names;
+          serverExpiresAt = now + GOFILE_SERVER_CACHE_TTL_MS;
+        }
+      }
+    } catch (err) {
+      if (signal?.aborted) throw makeAbortError(signal.reason);
+      console.warn('[Gofile] 获取服务器列表失败:', err.message);
     }
-  } catch (err) {
-    console.warn('[Gofile] 获取服务器列表失败:', err.message);
   }
-  return cachedServer || 'store1';
+
+  const pickRotating = (list) => {
+    const avail = list.filter((name) => !blocked.has(name));
+    if (!avail.length) return null;
+    const picked = avail[gofileServerCursor % avail.length];
+    gofileServerCursor = (gofileServerCursor + 1) % 1000000;
+    return picked;
+  };
+
+  return (
+    pickRotating(cachedServers) ||
+    pickRotating(GOFILE_FALLBACK_SERVERS) ||
+    cachedServers.find((name) => !exclude.includes(name)) ||
+    GOFILE_FALLBACK_SERVERS.find((name) => !exclude.includes(name)) ||
+    cachedServers[0] ||
+    'store1'
+  );
 }
 
 // Gofile 单次上传硬上限：实测 >4GB 会被服务端直接断连（UND_ERR_SOCKET other side closed），
@@ -554,8 +913,9 @@ const GOFILE_MAX_PART_BYTES = 3.8 * 1024 * 1024 * 1024;
 async function uploadFileToGofile(
   filePath,
   fileName,
-  { folderId, token, timeoutMs = 300000, mimeType = 'application/zip', endpointOverride = null } = {}
+  { folderId, token, timeoutMs = 300000, mimeType = 'application/zip', endpointOverride = null, signal = null } = {}
 ) {
+  if (signal?.aborted) throw makeAbortError(signal.reason);
   let statSize = 0;
   try {
     statSize = (await fs.promises.stat(filePath)).size;
@@ -564,15 +924,21 @@ async function uploadFileToGofile(
   const adaptiveTimeout = Math.min(1800000, Math.max(timeoutMs, 120000 + Math.ceil(statSize / (512 * 1024)) * 1000));
 
   let lastErr = null;
+  const triedServers = [];
   for (let attempt = 1; attempt <= 2; attempt++) {
-    const srv = endpointOverride ? 'custom' : await getGofileServer();
+    if (signal?.aborted) throw makeAbortError(signal.reason);
+    const srv = endpointOverride
+      ? 'custom'
+      : await getGofileServer({ exclude: triedServers, signal, forceRefresh: attempt > 1 });
+    if (!endpointOverride) triedServers.push(srv);
     const targetUrl = endpointOverride || `https://${srv}.gofile.io/contents/uploadfile`;
     try {
       const upRes = await postMultipartFileStream(targetUrl, filePath, {
         fileName,
         fields: { folderId, token },
         mimeType,
-        timeoutMs: adaptiveTimeout
+        timeoutMs: adaptiveTimeout,
+        signal
       });
       let upData;
       try {
@@ -585,14 +951,14 @@ async function uploadFileToGofile(
       }
       return upData.data || {};
     } catch (err) {
+      if (isAbortLikeError(err, signal)) throw makeAbortError(signal?.reason || err);
       lastErr = err;
-      // 节点失效时清空缓存，重试前重选新节点
+      // 节点失效时拉黑 5 分钟并轮换到下一个健康节点
       if (!endpointOverride) {
-        cachedServer = null;
-        serverExpiresAt = 0;
+        markGofileServerFailed(srv);
       }
       if (attempt === 1) {
-        console.warn(`[Gofile] 节点 ${srv} 上传失败(${err.message})，正在重选节点重试...`);
+        console.warn(`[Gofile] 节点 ${srv} 上传失败(${err.message})，已拉黑并切换节点重试...`);
       }
     }
   }
@@ -602,27 +968,34 @@ async function uploadFileToGofile(
 /**
  * 零落盘流式 ZIP 直传 Gofile：
  * 不在磁盘上复制出中间 `.zip` 文件，预扫 CRC-32 算出精确 Content-Length 后直接流式推给 Gofile。
- * 节点失败时自动清空节点缓存并复用已算好的 plan 重试一次（源文件完好在盘上）。
+ * 节点失败时拉黑失效节点并复用已算好的 plan 切换节点重试一次（源文件完好在盘上）。
  */
 async function uploadZipStreamToGofile(
   sourceDir,
   fileList,
   zipFileName,
-  { folderId, token, timeoutMs = 300000, mimeType = 'application/zip', endpointOverride = null } = {}
+  { folderId, token, timeoutMs = 300000, mimeType = 'application/zip', endpointOverride = null, signal = null } = {}
 ) {
+  if (signal?.aborted) throw makeAbortError(signal.reason);
   const plan = await planStoredZip(sourceDir, fileList);
   const adaptiveTimeout = Math.min(1800000, Math.max(timeoutMs, 120000 + Math.ceil(plan.totalSize / (512 * 1024)) * 1000));
 
   let lastErr = null;
+  const triedServers = [];
   for (let attempt = 1; attempt <= 2; attempt++) {
-    const srv = endpointOverride ? 'custom' : await getGofileServer();
+    if (signal?.aborted) throw makeAbortError(signal.reason);
+    const srv = endpointOverride
+      ? 'custom'
+      : await getGofileServer({ exclude: triedServers, signal, forceRefresh: attempt > 1 });
+    if (!endpointOverride) triedServers.push(srv);
     const targetUrl = endpointOverride || `https://${srv}.gofile.io/contents/uploadfile`;
     try {
       const upRes = await postMultipartZipStream(targetUrl, plan, {
         fileName: zipFileName,
         fields: { folderId, token },
         mimeType,
-        timeoutMs: adaptiveTimeout
+        timeoutMs: adaptiveTimeout,
+        signal
       });
       let upData;
       try {
@@ -635,13 +1008,13 @@ async function uploadZipStreamToGofile(
       }
       return { ...(upData.data || {}), zipSize: plan.totalSize, fileCount: plan.fileCount };
     } catch (err) {
+      if (isAbortLikeError(err, signal)) throw makeAbortError(signal?.reason || err);
       lastErr = err;
       if (!endpointOverride) {
-        cachedServer = null;
-        serverExpiresAt = 0;
+        markGofileServerFailed(srv);
       }
       if (attempt === 1) {
-        console.warn(`[Gofile] 节点 ${srv} 流式 ZIP 上传失败(${err.message})，正在重选节点重试...`);
+        console.warn(`[Gofile] 节点 ${srv} 流式 ZIP 上传失败(${err.message})，已拉黑并切换节点重试...`);
       }
     }
   }
@@ -2008,216 +2381,305 @@ function renderZipTemplate(template, meta = {}, quality = '', count = 0) {
  * @param {string} m3u8Url webplayback 返回的 media playlist URL
  * @param {string} encOut  输出加密 fMP4 的本地路径
  */
-async function fetchCencFmp4(m3u8Url, encOut) {
-  const base = m3u8Url.replace(/[^/]+$/, '');
-  const plRes = await fetch(m3u8Url, {
-    headers: { 'User-Agent': 'Mozilla/5.0' },
-    signal: AbortSignal.timeout(30000)
-  });
-  if (!plRes.ok) throw new Error(`拉取 HLS playlist 失败: HTTP ${plRes.status}`);
-  const playlist = await plRes.text();
-
-  let initUri = null, initRange = null;
-  let pendingRange = null;
-  let lastByteEnd = 0;
-  const segments = [];
-  for (const rawLine of playlist.split('\n')) {
-    const line = rawLine.trim();
-    if (line.startsWith('#EXT-X-MAP:')) {
-      const uriM = line.match(/URI="([^"]+)"/);
-      if (uriM) initUri = uriM[1];
-      const rM = line.match(/BYTERANGE="(\d+)(?:@(\d+))?"/);
-      if (rM) {
-        const len = Number(rM[1]);
-        const off = rM[2] !== undefined ? Number(rM[2]) : 0;
-        initRange = { offset: off, length: len };
-        lastByteEnd = off + len;
-      }
-    } else if (line.startsWith('#EXT-X-BYTERANGE:')) {
-      const rM = line.match(/#EXT-X-BYTERANGE:(\d+)(?:@(\d+))?/);
-      if (rM) {
-        const len = Number(rM[1]);
-        const off = rM[2] !== undefined ? Number(rM[2]) : lastByteEnd;
-        pendingRange = { offset: off, length: len };
-        lastByteEnd = off + len;
-      }
-    } else if (line && !line.startsWith('#')) {
-      segments.push({ uri: line, range: pendingRange });
-      pendingRange = null;
-    }
+async function fetchCencFmp4(m3u8Url, encOut, { signal = null, isEn = false } = {}) {
+  if (signal?.aborted) throw makeAbortError(signal.reason);
+  if (isMvWebplaybackUrl(m3u8Url)) {
+    throw createServiceError(standardErrorMessage('MEDIA_TYPE_MV', isEn), {
+      statusCode: 422,
+      errorCode: 'MEDIA_TYPE_MV'
+    });
   }
-  if (!initUri || !initRange) throw new Error('HLS 缺少 EXT-X-MAP 初始化段');
 
-  const readResponseRange = async (res, range) => {
-    const body = res.body;
-    if (!body) throw new Error('分片响应体为空');
-    const reader = body.getReader();
-    // 206 already returns only [offset, offset+length); a Range-ignored 200
-    // returns the whole file, so we stream-skip the prefix and cancel as soon
-    // as the requested window is complete (no full-file buffering in RAM).
-    const status200 = res.status === 200;
-    const skipBytes = range && status200 ? range.offset : 0;
-    const readLimit = range ? skipBytes + range.length : null;
-    const chunks = [];
-    let kept = 0;
-    let received = 0;
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (!value || !value.byteLength) continue;
-        let chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
-        const chunkStart = received;
-        received += chunk.byteLength;
-        if (readLimit === null || chunkStart < readLimit) {
-          if (readLimit !== null && chunkStart + chunk.byteLength > readLimit) {
-            chunk = chunk.subarray(0, readLimit - chunkStart);
-          }
-          if (skipBytes > 0) {
-            const endInChunk = chunkStart + chunk.byteLength;
-            if (endInChunk > skipBytes) {
-              const startInChunk = Math.max(0, skipBytes - chunkStart);
-              const piece = chunk.subarray(startInChunk);
-              chunks.push(piece);
-              kept += piece.byteLength;
-            }
-          } else {
-            chunks.push(chunk);
-            kept += chunk.byteLength;
-          }
-        }
-        if (readLimit !== null && received >= readLimit) {
-          try { await reader.cancel(); } catch {}
-          break;
-        }
-      }
-    } finally {
-      try { reader.releaseLock(); } catch {}
-    }
-    const buf = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, kept);
-    if (range) {
-      if (status200 && received < range.offset + range.length) {
-        throw new Error(`分片长度不足: got ${Math.max(0, received - range.offset)}, expected ${range.length}`);
-      }
-      if (buf.length < range.length) {
-        throw new Error(`分片长度不足: got ${buf.length}, expected ${range.length}`);
-      }
-      if (buf.length > range.length) {
-        return buf.subarray(0, range.length);
-      }
-    }
-    return buf;
-  };
+  const innerCtl = new AbortController();
+  const onExternalAbort = () => innerCtl.abort(signal.reason || makeAbortError());
+  if (signal) signal.addEventListener('abort', onExternalAbort, { once: true });
+  const innerSignal = innerCtl.signal;
 
-  const fetchRange = async (uri, range) => {
-    const full = uri.startsWith('http') ? uri : base + uri;
-    const headers = { 'User-Agent': 'Mozilla/5.0' };
-    if (range) headers.Range = `bytes=${range.offset}-${range.offset + range.length - 1}`;
-    const res = await fetch(full, { headers, signal: AbortSignal.timeout(60000) });
-    if (!res.ok && res.status !== 206) throw new Error(`拉取分片失败: HTTP ${res.status}`);
-    return readResponseRange(res, range);
-  };
-
-  // 有界并发拉取 + 顺序流式落盘：最多同时在内存中缓冲 2 * SEG_CONCURRENCY 个分片，
-  // 彻底去掉 Buffer.concat(parts) 对整首文件的全量内存拼接。
-  const SEG_CONCURRENCY = Math.max(1, parseInt(process.env.HLS_SEG_CONCURRENCY || '8', 10));
-  const MAX_REORDER_WINDOW = SEG_CONCURRENCY * 2;
-  const initBuf = await fetchRange(initUri, initRange);
-
-  let fh = null;
-  let writePos = 0;
-  const writeFull = async (buf) => {
-    let off = 0;
-    while (off < buf.length) {
-      const { bytesWritten } = await fh.write(buf, off, buf.length - off, writePos);
-      if (bytesWritten <= 0) throw new Error('写入加密 fMP4 失败: 写入字节数为 0');
-      off += bytesWritten;
-      writePos += bytesWritten;
-    }
-  };
   try {
-    fh = await fs.promises.open(encOut, 'w');
-    await writeFull(initBuf);
+    const base = m3u8Url.replace(/[^/]+$/, '');
+    let playlist = '';
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const plRes = await fetch(m3u8Url, {
+          headers: { 'User-Agent': 'Mozilla/5.0' },
+          signal: combineAbortSignals(innerSignal, 30000)
+        });
+        if (!plRes.ok) {
+          if (plRes.status === 429) {
+            throw createServiceError(standardErrorMessage('UPSTREAM_RATE_LIMITED', isEn), { statusCode: 429, errorCode: 'UPSTREAM_RATE_LIMITED' });
+          }
+          if (plRes.status === 451) {
+            throw createServiceError(standardErrorMessage('REGION_UNAVAILABLE', isEn), { statusCode: 451, errorCode: 'REGION_UNAVAILABLE' });
+          }
+          throw createServiceError(`拉取 HLS playlist 失败: HTTP ${plRes.status}`, { statusCode: 502, errorCode: 'UPSTREAM_ERROR' });
+        }
+        playlist = await plRes.text();
+        break;
+      } catch (plErr) {
+        if (signal?.aborted) throw makeAbortError(signal.reason);
+        if (attempt === 0 && isTransientStreamError(plErr)) {
+          await sleepWithSignal(600, innerSignal);
+          continue;
+        }
+        if (plErr?.errorCode) throw plErr;
+        if (isTimeoutError(plErr)) {
+          throw createServiceError(standardErrorMessage('UPSTREAM_TIMEOUT', isEn), { statusCode: 504, errorCode: 'UPSTREAM_TIMEOUT', cause: plErr });
+        }
+        throw createServiceError(`拉取 HLS playlist 失败: ${plErr.message}`, { statusCode: 502, errorCode: 'UPSTREAM_ERROR', cause: plErr });
+      }
+    }
 
-    const readyMap = new Map();
-    let nextFetchIdx = 0;
-    let nextWriteIdx = 0;
-    let writeFlushPromise = Promise.resolve();
-    let windowWaiters = [];
+    // 专辑内附赠 MV 的 webplayback 会返回多轨视频 master playlist（含 #EXT-X-STREAM-INF），
+    // 并非音频 media playlist；直接识别为 MEDIA_TYPE_MV，绝不误报「HLS 缺少 EXT-X-MAP 初始化段」。
+    if (/^#EXT-X-STREAM-INF:/m.test(playlist) || playlist.includes('#EXT-X-STREAM-INF')) {
+      throw createServiceError(standardErrorMessage('MEDIA_TYPE_MV', isEn), {
+        statusCode: 422,
+        errorCode: 'MEDIA_TYPE_MV'
+      });
+    }
 
-    const notifyWindow = () => {
-      const waiters = windowWaiters;
-      windowWaiters = [];
-      for (const fn of waiters) fn();
+    let initUri = null, initRange = null;
+    let pendingRange = null;
+    let lastByteEnd = 0;
+    const segments = [];
+    for (const rawLine of playlist.split('\n')) {
+      const line = rawLine.trim();
+      if (line.startsWith('#EXT-X-MAP:')) {
+        const uriM = line.match(/URI="([^"]+)"/);
+        if (uriM) initUri = uriM[1];
+        const rM = line.match(/BYTERANGE="(\d+)(?:@(\d+))?"/);
+        if (rM) {
+          const len = Number(rM[1]);
+          const off = rM[2] !== undefined ? Number(rM[2]) : 0;
+          initRange = { offset: off, length: len };
+          lastByteEnd = off + len;
+        }
+      } else if (line.startsWith('#EXT-X-BYTERANGE:')) {
+        const rM = line.match(/#EXT-X-BYTERANGE:(\d+)(?:@(\d+))?/);
+        if (rM) {
+          const len = Number(rM[1]);
+          const off = rM[2] !== undefined ? Number(rM[2]) : lastByteEnd;
+          pendingRange = { offset: off, length: len };
+          lastByteEnd = off + len;
+        }
+      } else if (line && !line.startsWith('#')) {
+        segments.push({ uri: line, range: pendingRange });
+        pendingRange = null;
+      }
+    }
+    if (!initUri || !initRange) {
+      throw createServiceError(
+        isEn ? 'HLS playlist missing EXT-X-MAP init segment' : 'HLS 缺少 EXT-X-MAP 初始化段',
+        { statusCode: 502, errorCode: 'UPSTREAM_ERROR' }
+      );
+    }
+
+    const readResponseRange = async (res, range) => {
+      const body = res.body;
+      if (!body) throw new Error('分片响应体为空');
+      const reader = body.getReader();
+      // 206 already returns only [offset, offset+length); a Range-ignored 200
+      // returns the whole file, so we stream-skip the prefix and cancel as soon
+      // as the requested window is complete (no full-file buffering in RAM).
+      const status200 = res.status === 200;
+      const skipBytes = range && status200 ? range.offset : 0;
+      const readLimit = range ? skipBytes + range.length : null;
+      const chunks = [];
+      let kept = 0;
+      let received = 0;
+      try {
+        while (true) {
+          if (innerSignal.aborted) {
+            try { await reader.cancel(); } catch {}
+            throw makeAbortError(innerSignal.reason);
+          }
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || !value.byteLength) continue;
+          let chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+          const chunkStart = received;
+          received += chunk.byteLength;
+          if (readLimit === null || chunkStart < readLimit) {
+            if (readLimit !== null && chunkStart + chunk.byteLength > readLimit) {
+              chunk = chunk.subarray(0, readLimit - chunkStart);
+            }
+            if (skipBytes > 0) {
+              const endInChunk = chunkStart + chunk.byteLength;
+              if (endInChunk > skipBytes) {
+                const startInChunk = Math.max(0, skipBytes - chunkStart);
+                const piece = chunk.subarray(startInChunk);
+                chunks.push(piece);
+                kept += piece.byteLength;
+              }
+            } else {
+              chunks.push(chunk);
+              kept += chunk.byteLength;
+            }
+          }
+          if (readLimit !== null && received >= readLimit) {
+            try { await reader.cancel(); } catch {}
+            break;
+          }
+        }
+      } finally {
+        try { reader.releaseLock(); } catch {}
+      }
+      const buf = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, kept);
+      if (range) {
+        if (status200 && received < range.offset + range.length) {
+          throw new Error(`分片长度不足: got ${Math.max(0, received - range.offset)}, expected ${range.length}`);
+        }
+        if (buf.length < range.length) {
+          throw new Error(`分片长度不足: got ${buf.length}, expected ${range.length}`);
+        }
+        if (buf.length > range.length) {
+          return buf.subarray(0, range.length);
+        }
+      }
+      return buf;
     };
 
-    const waitForWindow = (idx) => new Promise((resolve) => {
-      const check = () => {
-        if (idx - nextWriteIdx < MAX_REORDER_WINDOW) {
-          resolve();
-        } else {
-          windowWaiters.push(check);
+    const fetchRange = async (uri, range) => {
+      if (innerSignal.aborted) throw makeAbortError(innerSignal.reason);
+      const full = uri.startsWith('http') ? uri : base + uri;
+      const headers = { 'User-Agent': 'Mozilla/5.0' };
+      if (range) headers.Range = `bytes=${range.offset}-${range.offset + range.length - 1}`;
+      const res = await fetch(full, { headers, signal: combineAbortSignals(innerSignal, 60000) });
+      if (!res.ok && res.status !== 206) {
+        try { await res.body?.cancel(); } catch {}
+        throw createServiceError(`拉取分片失败: HTTP ${res.status}`, {
+          statusCode: res.status === 429 ? 429 : 502,
+          errorCode: res.status === 429 ? 'UPSTREAM_RATE_LIMITED' : 'UPSTREAM_ERROR'
+        });
+      }
+      return readResponseRange(res, range);
+    };
+
+    const fetchRangeWithRetry = async (uri, range) => {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          return await fetchRange(uri, range);
+        } catch (err) {
+          if (signal?.aborted || innerSignal.aborted) throw makeAbortError(signal?.reason || innerSignal.reason || err);
+          if (attempt === 0) {
+            await sleepWithSignal(600, innerSignal);
+            continue;
+          }
+          throw err;
+        }
+      }
+    };
+
+    // 有界并发拉取 + 顺序流式落盘：最多同时在内存中缓冲 2 * SEG_CONCURRENCY 个分片，
+    // 彻底去掉 Buffer.concat(parts) 对整首文件的全量内存拼接。
+    const SEG_CONCURRENCY = Math.max(1, parseInt(process.env.HLS_SEG_CONCURRENCY || '8', 10));
+    const MAX_REORDER_WINDOW = SEG_CONCURRENCY * 2;
+    const initBuf = await fetchRangeWithRetry(initUri, initRange);
+
+    let fh = null;
+    let writePos = 0;
+    const writeFull = async (buf) => {
+      let off = 0;
+      while (off < buf.length) {
+        const { bytesWritten } = await fh.write(buf, off, buf.length - off, writePos);
+        if (bytesWritten <= 0) throw new Error('写入加密 fMP4 失败: 写入字节数为 0');
+        off += bytesWritten;
+        writePos += bytesWritten;
+      }
+    };
+    try {
+      fh = await fs.promises.open(encOut, 'w');
+      await writeFull(initBuf);
+
+      const readyMap = new Map();
+      let nextFetchIdx = 0;
+      let nextWriteIdx = 0;
+      let writeFlushPromise = Promise.resolve();
+      let windowWaiters = [];
+      let firstErr = null;
+
+      const notifyWindow = () => {
+        const waiters = windowWaiters;
+        windowWaiters = [];
+        for (const fn of waiters) fn();
+      };
+
+      const onInnerAbortWake = () => notifyWindow();
+      innerSignal.addEventListener('abort', onInnerAbortWake, { once: true });
+
+      const waitForWindow = (idx) => new Promise((resolve) => {
+        const check = () => {
+          if (firstErr || innerSignal.aborted || idx - nextWriteIdx < MAX_REORDER_WINDOW) {
+            resolve();
+          } else {
+            windowWaiters.push(check);
+          }
+        };
+        check();
+      });
+
+      const flushReady = () => {
+        writeFlushPromise = writeFlushPromise.then(async () => {
+          while (!firstErr && !innerSignal.aborted && readyMap.has(nextWriteIdx)) {
+            const chunk = readyMap.get(nextWriteIdx);
+            readyMap.delete(nextWriteIdx);
+            nextWriteIdx++;
+            notifyWindow();
+            await writeFull(chunk);
+          }
+        });
+        return writeFlushPromise;
+      };
+
+      const lane = async () => {
+        while (!firstErr && !innerSignal.aborted) {
+          const i = nextFetchIdx++;
+          if (i >= segments.length) break;
+          await waitForWindow(i);
+          if (firstErr || innerSignal.aborted) break;
+          const seg = segments[i];
+          const segBuf = await fetchRangeWithRetry(seg.uri, seg.range);
+          if (firstErr || innerSignal.aborted) break;
+          readyMap.set(i, segBuf);
+          await flushReady();
         }
       };
-      check();
-    });
 
-    const flushReady = () => {
-      writeFlushPromise = writeFlushPromise.then(async () => {
-        while (readyMap.has(nextWriteIdx)) {
-          const chunk = readyMap.get(nextWriteIdx);
-          readyMap.delete(nextWriteIdx);
-          nextWriteIdx++;
-          notifyWindow();
-          await writeFull(chunk);
-        }
-      });
-      return writeFlushPromise;
-    };
-
-    let firstErr = null;
-    const lane = async () => {
-      while (!firstErr) {
-        const i = nextFetchIdx++;
-        if (i >= segments.length) break;
-        await waitForWindow(i);
-        if (firstErr) break;
-        const seg = segments[i];
-        let segBuf;
-        try {
-          segBuf = await fetchRange(seg.uri, seg.range);
-        } catch {
-          await new Promise((r) => setTimeout(r, 300));
-          segBuf = await fetchRange(seg.uri, seg.range);
-        }
-        readyMap.set(i, segBuf);
-        await flushReady();
+      const laneCount = Math.min(SEG_CONCURRENCY, Math.max(1, segments.length));
+      try {
+        await Promise.all(
+          Array.from({ length: laneCount }, () =>
+            lane().catch((err) => {
+              if (!firstErr) firstErr = err;
+              if (!innerCtl.signal.aborted) innerCtl.abort(err);
+              notifyWindow();
+              throw err;
+            })
+          )
+        );
+        await writeFlushPromise;
+      } finally {
+        try { innerSignal.removeEventListener('abort', onInnerAbortWake); } catch {}
       }
-    };
-
-    const laneCount = Math.min(SEG_CONCURRENCY, Math.max(1, segments.length));
-    await Promise.all(
-      Array.from({ length: laneCount }, () =>
-        lane().catch((err) => {
-          if (!firstErr) firstErr = err;
-          notifyWindow();
-          throw err;
-        })
-      )
-    );
-    await writeFlushPromise;
-    if (firstErr) throw firstErr;
-    return segments.length;
-  } catch (err) {
-    if (fh) {
-      try { await fh.close(); } catch {}
-      fh = null;
+      if (signal?.aborted) throw makeAbortError(signal.reason);
+      if (firstErr) throw firstErr;
+      return segments.length;
+    } catch (err) {
+      if (fh) {
+        try { await fh.close(); } catch {}
+        fh = null;
+      }
+      try { await fs.promises.unlink(encOut); } catch {}
+      if (signal?.aborted) throw makeAbortError(signal.reason);
+      throw err;
+    } finally {
+      if (fh) {
+        try { await fh.close(); } catch {}
+      }
     }
-    try { await fs.promises.unlink(encOut); } catch {}
-    throw err;
   } finally {
-    if (fh) {
-      try { await fh.close(); } catch {}
+    if (signal) {
+      try { signal.removeEventListener('abort', onExternalAbort); } catch {}
     }
   }
 }
@@ -2225,23 +2687,31 @@ async function fetchCencFmp4(m3u8Url, encOut) {
 /* ==================== 核心转存处理 ==================== */
 
 /**
- * 同一 batchId 的 finalize 必须互斥：客户端重试、或 isLastTrack 提前触发时，
- * 两个 zip_pack.py 同时写同一个 .zip 会产出损坏文件，先结束的还会把 sessionDir 删掉。
- * 重复请求直接复用进行中的 Promise，不重复打包。
+ * 同一 batchId 的 finalize 统一互斥表：无论是 isLastTrack 触发还是显式 finalizeBatch 请求，
+ * 均共享同一把互斥锁，重复/并发请求直接复用进行中的 Promise，避免重复打包或互删会话目录。
  */
-const _finalizeInFlight = new Map();
+const finalizeInFlight = new Map(); // batchId -> Promise<result>
 async function finalizeBatchSession(opts) {
   const key = String(opts?.batchId || '');
   if (!key) return _finalizeBatchSessionCore(opts);
-  const existing = _finalizeInFlight.get(key);
+  const existing = finalizeInFlight.get(key);
   if (existing) {
-    console.warn(`[Cloud-Transfer] batch ${key} 的打包请求已在执行，复用进行中的结果`);
+    console.warn(`[Cloud-Transfer] ♻️ 批次 ${key} 的打包请求已在执行，复用进行中的结果`);
     return existing;
   }
-  const p = _finalizeBatchSessionCore(opts).finally(() => {
-    if (_finalizeInFlight.get(key) === p) _finalizeInFlight.delete(key);
+  const p = (async () => {
+    if (opts.requireSessionDir && !fs.existsSync(opts.sessionDir)) {
+      throw createServiceError(
+        opts.isEn ? `Batch session not found or expired: ${key}` : `批处理会话不存在或已过期: ${key}`,
+        { statusCode: 404, errorCode: 'TRANSFER_ERROR' }
+      );
+    }
+    return _finalizeBatchSessionCore(opts);
+  })().finally(() => {
+    // 仅由创建者释放互斥锁，避免复用方提前清理
+    if (finalizeInFlight.get(key) === p) finalizeInFlight.delete(key);
   });
-  _finalizeInFlight.set(key, p);
+  finalizeInFlight.set(key, p);
   return p;
 }
 
@@ -2258,6 +2728,7 @@ async function _finalizeBatchSessionCore({
   splitMaxMB = 0,
   folderId,
   token,
+  signal = null,
   chosenFormatName = quality,
   qualityFallback = '',
   isEn = false,
@@ -2341,7 +2812,8 @@ async function _finalizeBatchSessionCore({
         console.log(`[Cloud-Transfer] 📦 分卷 ${i + 1}/${groups.length} 开始零落盘流式打包直传: ${partName} (${partFiles.length} 个文件)...`);
         const upData = await uploadZipStreamToGofile(sessionDir, partFiles, partName, {
           folderId: currentFolderId,
-          token: currentToken
+          token: currentToken,
+          signal
         });
         currentFolderId = upData.parentFolder || currentFolderId;
         currentToken = upData.guestToken || currentToken;
@@ -2412,7 +2884,8 @@ async function _finalizeBatchSessionCore({
     const upData = await uploadZipStreamToGofile(sessionDir, null, finalZipName, {
       folderId,
       token,
-      timeoutMs: 300000
+      timeoutMs: 300000,
+      signal
     });
 
     const tEnd = performance.now();
@@ -2435,34 +2908,32 @@ async function _finalizeBatchSessionCore({
   }
 }
 
-// finalize 互斥表：同一 batchId 的并发 finalize 会重复打包同一 session，并在失败路径里互删目录/互删 zip，
-// 导致两边都可能拿不到成品。这里让重复请求复用第一个请求的 Promise（不新增任何 HTTP 行为）。
-const finalizeInFlight = new Map(); // batchId -> Promise<result>
-
-/** 用 ffprobe 读取音频时长（秒）；失败返回 0，交由调用方降级 */
-async function probeAudioDurationSec(filePath) {
+/** 用 ffprobe 读取音频时长（秒）；非中止错误失败返回 0，交由调用方降级 */
+async function probeAudioDurationSec(filePath, { signal = null } = {}) {
+  if (signal?.aborted) throw makeAbortError(signal.reason);
   try {
-    const { stdout } = await execFileAsync('ffprobe', [
+    const { stdout } = await execFileWithSignal('ffprobe', [
       '-v', 'error',
       '-show_entries', 'format=duration',
       '-of', 'default=nw=1:nk=1',
       filePath
-    ], { timeout: 15000, maxBuffer: 1024 * 1024 });
+    ], { timeout: 15000, maxBuffer: 1024 * 1024, signal });
     const dur = parseFloat(String(stdout).trim());
     return Number.isFinite(dur) && dur > 0 ? dur : 0;
   } catch (e) {
+    if (isAbortLikeError(e, signal)) throw makeAbortError(signal?.reason || e);
     console.warn('[Cloud-Transfer] ffprobe 读取时长失败 (降级为全量解码校验):', (e.message || '').slice(0, 120));
     return 0;
   }
 }
 
 /**
- * 解密后音频可解码性校验：单点 `-t 1` 只覆盖开头 1 秒，中后段若仍有残留密文（CENC 部分样本未解密
- * 非常常见）会照样交付坏文件。这里改为三段抽样解码：0s / 50% / 结尾前 2s；任一采样点解码失败
- * 即拒绝交付，并记录具体位置与 ffmpeg 原因。取不到时长时降级为全量解码（带超时）。
+ * 解密后音频可解码性校验：三段抽样解码（0s / 50% / 结尾前 2s）并发探测提速，
+ * 任一采样点解码失败立即 abort 其余探测进程并拒绝交付；遵循外部 signal 取消。
  */
-async function assertDecryptedAudioPlayable(filePath, tag = '') {
-  const durationSec = await probeAudioDurationSec(filePath);
+async function assertDecryptedAudioPlayable(filePath, tag = '', { signal = null } = {}) {
+  if (signal?.aborted) throw makeAbortError(signal.reason);
+  const durationSec = await probeAudioDurationSec(filePath, { signal });
   const samplePoints = durationSec > 0
     ? [...new Set([0, durationSec / 2, Math.max(0, durationSec - 2)].map((p) => Math.max(0, Math.round(p * 1000) / 1000)))]
     : [];
@@ -2471,31 +2942,64 @@ async function assertDecryptedAudioPlayable(filePath, tag = '') {
   if (!samplePoints.length) {
     // 时长未知：全量解码；超时只说明「没验完」，不算解码错误（避免超大文件被误杀）
     try {
-      await execFileAsync('ffmpeg', ['-v', 'error', '-xerror', '-i', filePath, '-f', 'null', '-'], { timeout: 90000, maxBuffer: 4 * 1024 * 1024 });
+      await execFileWithSignal('ffmpeg', ['-v', 'error', '-xerror', '-i', filePath, '-f', 'null', '-'], {
+        timeout: 90000,
+        maxBuffer: 4 * 1024 * 1024,
+        signal
+      });
     } catch (e) {
-      if (e.killed || e.signal || /ETIMEDOUT|timed?\s?out/i.test(String(e.message || ''))) {
+      if (isAbortLikeError(e, signal)) throw makeAbortError(signal?.reason || e);
+      if (e.killed || e.signal || isTimeoutError(e)) {
         console.warn(`[Cloud-Transfer] ${prefix}全量解码校验超时，按已解出的部分放行`);
         return { durationSec: 0, sampled: [], mode: 'full-timeout' };
       }
       const reason = String(e.stderr || e.message || '').trim().slice(0, 200);
       console.error(`[Cloud-Transfer] ${prefix}全量解码校验失败: ${reason}`);
-      throw new Error('此歌曲解密校验失败（全量解码不可用），暂无法转存');
+      throw createServiceError('此歌曲解密校验失败（全量解码不可用），暂无法转存', {
+        statusCode: 500,
+        errorCode: 'DECRYPT_ERROR',
+        cause: e
+      });
     }
     return { durationSec: 0, sampled: [], mode: 'full' };
   }
 
-  for (const p of samplePoints) {
-    try {
-      await execFileAsync('ffmpeg', [
-        '-v', 'error', '-xerror',
-        '-ss', String(p),
-        '-i', filePath,
-        '-t', '1', '-f', 'null', '-'
-      ], { timeout: 20000, maxBuffer: 4 * 1024 * 1024 });
-    } catch (e) {
-      const reason = String(e.stderr || e.message || '').trim().slice(0, 200);
-      console.error(`[Cloud-Transfer] ${prefix}解密校验失败 @${p.toFixed(2)}s/${durationSec.toFixed(1)}s: ${reason}`);
-      throw new Error(`此歌曲解密校验失败（${p.toFixed(1)}s 处无法解码），暂无法转存`);
+  // 多采样点并发探测，任一点解码失败立即终止其他并发 ffprobe/ffmpeg 子进程
+  const probeCtl = new AbortController();
+  const onExternalAbort = () => probeCtl.abort(signal.reason || makeAbortError());
+  if (signal) signal.addEventListener('abort', onExternalAbort, { once: true });
+
+  try {
+    let firstDecodeErr = null;
+    await Promise.all(
+      samplePoints.map(async (p) => {
+        try {
+          await execFileWithSignal('ffmpeg', [
+            '-v', 'error', '-xerror',
+            '-ss', String(p),
+            '-i', filePath,
+            '-t', '1', '-f', 'null', '-'
+          ], { timeout: 20000, maxBuffer: 4 * 1024 * 1024, signal: probeCtl.signal });
+        } catch (e) {
+          if (signal?.aborted) throw makeAbortError(signal.reason);
+          if (firstDecodeErr) return; // 已被另一采样点的解码失败触发中止
+          const reason = String(e.stderr || e.message || '').trim().slice(0, 200);
+          console.error(`[Cloud-Transfer] ${prefix}解密校验失败 @${p.toFixed(2)}s/${durationSec.toFixed(1)}s: ${reason}`);
+          const decErr = createServiceError(`此歌曲解密校验失败（${p.toFixed(1)}s 处无法解码），暂无法转存`, {
+            statusCode: 500,
+            errorCode: 'DECRYPT_ERROR',
+            cause: e
+          });
+          firstDecodeErr = decErr;
+          if (!probeCtl.signal.aborted) probeCtl.abort(decErr);
+          throw decErr;
+        }
+      })
+    );
+    if (firstDecodeErr) throw firstDecodeErr;
+  } finally {
+    if (signal) {
+      try { signal.removeEventListener('abort', onExternalAbort); } catch {}
     }
   }
   return { durationSec, sampled: samplePoints, mode: 'sampled' };
@@ -2503,6 +3007,8 @@ async function assertDecryptedAudioPlayable(filePath, tag = '') {
 
 async function processTransfer(body, { signal } = {}) {
   const t0 = performance.now();
+  const hookBase = getHookBase();
+  const wrapperBase = getWrapperBase();
   const {
     adamId,
     quality = 'Lossless',
@@ -2533,47 +3039,28 @@ async function processTransfer(body, { signal } = {}) {
   const isEn = String(lang || 'zh').toLowerCase().startsWith('en');
   const safeSessionDir = batchId ? resolveSafeSessionDir(batchId) : null;
   const safeOutputDir = outputDir ? resolveSafeTmpPath(outputDir) : null;
-  const withAbortSignal = (timeoutMs) => {
-    const tSig = AbortSignal.timeout(timeoutMs);
-    return signal ? AbortSignal.any([signal, tSig]) : tSig;
-  };
+  const withAbortSignal = (timeoutMs) => combineAbortSignals(signal, timeoutMs);
 
   // 0. 如果是批处理全辑最终打包请求 (3 线程并发转存全部就绪后统一打包上传)
   if (finalizeBatch && batchId) {
-    // 同一 batchId 的并发 finalize 复用同一 Promise，避免重复打包 / 互删目录
-    const inflight = finalizeInFlight.get(batchId);
-    if (inflight) {
-      console.log(`[Cloud-Transfer] ♻️ 批次 ${batchId} 已有 finalize 在执行，复用同一结果`);
-      return inflight;
-    }
-    const task = (async () => {
-      if (!fs.existsSync(safeSessionDir)) {
-        throw new Error(isEn ? `Batch session not found or expired: ${batchId}` : `批处理会话不存在或已过期: ${batchId}`);
-      }
-      return finalizeBatchSession({
-        batchId,
-        sessionDir: safeSessionDir,
-        zipFilename,
-        zipTemplate,
-        meta,
-        quality,
-        totalFilesHint: body.totalFiles || 0,
-        failedTracks,
-        noUpload,
-        splitMaxMB: Number(body.splitMaxMB || 0),
-        folderId,
-        token,
-        isEn,
-        t0
-      });
-    })();
-    finalizeInFlight.set(batchId, task);
-    try {
-      return await task;
-    } finally {
-      // 仅由创建者清理登记，避免复用方提前释放互斥锁
-      if (finalizeInFlight.get(batchId) === task) finalizeInFlight.delete(batchId);
-    }
+    return finalizeBatchSession({
+      batchId,
+      sessionDir: safeSessionDir,
+      requireSessionDir: true,
+      zipFilename,
+      zipTemplate,
+      meta,
+      quality,
+      totalFilesHint: body.totalFiles || 0,
+      failedTracks,
+      noUpload,
+      splitMaxMB: Number(body.splitMaxMB || 0),
+      folderId,
+      token,
+      signal,
+      isEn,
+      t0
+    });
   }
 
   const shouldSaveLyricsFile = saveLyricsFile !== undefined 
@@ -2600,24 +3087,101 @@ async function processTransfer(body, { signal } = {}) {
   // 1. 如果没有直接传 hookFileUrl，通过 127.0.0.1:31408/parse/song/{adamId} 获取
   let webplaybackM3u8 = null; // 当 master 为 M4P 单文件时，回退 /webplayback 标准 HLS
   if (!audioHookUrl) {
-    if (!adamId) throw new Error('缺少 adamId 或 hookFileUrl');
-    const parseRes = await fetch(`${HOOK_BASE}/parse/song/${adamId}`, { signal: withAbortSignal(30000) });
+    if (!adamId) {
+      throw createServiceError(isEn ? 'Missing adamId or hookFileUrl' : '缺少 adamId 或 hookFileUrl', {
+        statusCode: 400,
+        errorCode: 'BAD_REQUEST'
+      });
+    }
+    let parseRes;
+    try {
+      parseRes = await fetch(`${hookBase}/parse/song/${adamId}`, { signal: withAbortSignal(30000) });
+    } catch (fetchErr) {
+      if (isAbortLikeError(fetchErr, signal)) throw makeAbortError(signal?.reason || fetchErr);
+      if (isTimeoutError(fetchErr)) {
+        throw createServiceError(standardErrorMessage('UPSTREAM_TIMEOUT', isEn), {
+          statusCode: 504,
+          errorCode: 'UPSTREAM_TIMEOUT',
+          cause: fetchErr
+        });
+      }
+      throw createServiceError(
+        isEn ? `Failed to reach parse service: ${fetchErr.message}` : `请求解析服务失败: ${fetchErr.message}`,
+        { statusCode: 502, errorCode: 'UPSTREAM_ERROR', cause: fetchErr }
+      );
+    }
     if (!parseRes.ok) {
       const parseErr = await parseRes.json().catch(() => ({}));
-      // master m3u8 解析不出变体（wrapper 返回 M4P 单文件 + accessKey）：改用 /webplayback 拿标准 HLS
-      // 注意：`failed to get m3u8` 已被 src/ui.rs 改写成中文提示，此处只按实际可命中的 msg 判断
-      if (parseErr.msg?.includes('No variants')) {
+      const parseErrorCode = String(parseErr?.errorCode || '').trim();
+      const rawMsg = String(parseErr?.msg || parseErr?.error || '').trim();
+
+      // 优先精确分流明确的上游结构化错误（仅 451 / REGION_UNAVAILABLE 归因地区无资源）
+      if (parseRes.status === 451 || parseErrorCode === 'REGION_UNAVAILABLE') {
+        throw createServiceError(standardErrorMessage('REGION_UNAVAILABLE', isEn), {
+          statusCode: 451,
+          errorCode: 'REGION_UNAVAILABLE'
+        });
+      }
+      if (parseErrorCode === 'MEDIA_TYPE_MV') {
+        throw createServiceError(standardErrorMessage('MEDIA_TYPE_MV', isEn), {
+          statusCode: 422,
+          errorCode: 'MEDIA_TYPE_MV'
+        });
+      }
+      if (parseRes.status === 429 || parseErrorCode === 'UPSTREAM_RATE_LIMITED') {
+        throw createServiceError(standardErrorMessage('UPSTREAM_RATE_LIMITED', isEn), {
+          statusCode: 429,
+          errorCode: 'UPSTREAM_RATE_LIMITED'
+        });
+      }
+      if (parseRes.status === 503 || parseErrorCode === 'SESSION_EXPIRED') {
+        throw createServiceError(standardErrorMessage('SESSION_EXPIRED', isEn), {
+          statusCode: 503,
+          errorCode: 'SESSION_EXPIRED'
+        });
+      }
+      if (parseRes.status === 504 || parseErrorCode === 'UPSTREAM_TIMEOUT') {
+        throw createServiceError(standardErrorMessage('UPSTREAM_TIMEOUT', isEn), {
+          statusCode: 504,
+          errorCode: 'UPSTREAM_TIMEOUT'
+        });
+      }
+
+      // 422 / CLASSIC_M4P_ONLY / No variants / master m3u8 too large → 触发 M4P /webplayback Widevine 回退
+      const shouldFallbackWebplayback = parseRes.status === 422
+        || parseErrorCode === 'CLASSIC_M4P_ONLY'
+        || rawMsg.includes('No variants')
+        || /master m3u8 too large/i.test(rawMsg);
+
+      let wpFallbackErr = null;
+      if (shouldFallbackWebplayback) {
         try {
-          const wpRes = await fetch(`${WRAPPER_BASE}/webplayback?adamId=${adamId}`, { signal: withAbortSignal(15000) });
-          if (wpRes.ok) {
-            const wpData = await wpRes.json();
+          const wpRes = await fetch(`${wrapperBase}/webplayback?adamId=${encodeURIComponent(String(adamId))}`, {
+            signal: withAbortSignal(15000)
+          });
+          const wpData = await wpRes.json().catch(() => ({}));
+          const wpErrCode = String(wpData?.errorCode || '').trim();
+          const wpMsg = String(wpData?.msg || wpData?.error || '').trim();
+          if (!wpRes.ok) {
+            wpFallbackErr = classifyUpstreamResponseError({
+              status: wpRes.status,
+              errorCode: wpErrCode,
+              msg: wpMsg,
+              isEn,
+              defaultMsg: isEn ? `Webplayback fallback failed (HTTP ${wpRes.status})` : `webplayback 回退失败 (HTTP ${wpRes.status})`
+            });
+          } else {
             const wpUrl = wpData?.data?.m3u8;
+            if (wpUrl && isMvWebplaybackUrl(wpUrl)) {
+              throw createServiceError(standardErrorMessage('MEDIA_TYPE_MV', isEn), {
+                statusCode: 422,
+                errorCode: 'MEDIA_TYPE_MV'
+              });
+            }
             if (wpUrl && wpUrl.includes('.m3u8')) {
               webplaybackM3u8 = wpUrl;
               // webplayback 为 ISO-23001-7 (CENC) 抽样加密 HLS，音质为 AAC 256kbps 上限（Apple 端格式限制）
               chosenFormatName = 'AAC (webplayback)';
-              // 用户要的是 ALAC/Hi-Res/杜比但该曲只有 M4P 单文件（无变体可选）时，明确告知降级，
-              // 与「杜比无版本回退 ALAC」保持一致，避免用户以为拿到的是无损
               const wantsLossless = !/aac/i.test(quality || '');
               if (wantsLossless) {
                 qualityFallback = isEn
@@ -2625,33 +3189,54 @@ async function processTransfer(body, { signal } = {}) {
                   : '该曲目仅提供 AAC 256k 单文件源（无无损/Hi-Res 版本），已回退为 AAC (webplayback)';
               }
               console.log(`[Cloud-Transfer] master 为 M4P 单文件，回退 webplayback CENC HLS 拉流+解密: ${adamId}（请求音质 ${quality}）`);
+            } else {
+              wpFallbackErr = classifyUpstreamResponseError({
+                status: wpErrCode ? 0 : 502,
+                errorCode: wpErrCode || 'UPSTREAM_ERROR',
+                msg: wpMsg || (isEn ? 'Webplayback fallback returned no m3u8 playlist' : 'webplayback 回退未返回有效 m3u8 播放清单'),
+                isEn
+              });
             }
           }
         } catch (e) {
+          if (isAbortLikeError(e, signal)) throw makeAbortError(signal?.reason || e);
+          if (e?.errorCode) throw e;
           console.warn(`[Cloud-Transfer] webplayback 回退拉流失败: ${e.message}`);
+          if (isTimeoutError(e)) {
+            wpFallbackErr = createServiceError(standardErrorMessage('UPSTREAM_TIMEOUT', isEn), {
+              statusCode: 504,
+              errorCode: 'UPSTREAM_TIMEOUT',
+              cause: e
+            });
+          } else {
+            wpFallbackErr = createServiceError(
+              isEn ? `Webplayback fallback request failed: ${e.message}` : `webplayback 回退请求失败: ${e.message}`,
+              { statusCode: 502, errorCode: 'UPSTREAM_ERROR', cause: e }
+            );
+          }
         }
       }
+
       if (!webplaybackM3u8) {
-        const rawMsg = parseErr.msg || '';
-        if (parseRes.status === 429) {
-          throw new Error(isEn ? 'Rate limited by upstream service (HTTP 429), please retry later' : '上游解析接口请求过于频繁 (HTTP 429)，请稍后重试');
-        }
-        // 仅在明确无资源/404/未上架信息时归因地区版权，避免将 5xx/超时误报为无版权
-        const isRegionMissing = parseRes.status === 404
-          || rawMsg === 'failed to get m3u8'
-          || rawMsg.includes('No variants')
-          || /无资源|无版权|未上架/.test(rawMsg);
-        if (isRegionMissing) {
-          throw new Error(isEn
-            ? 'This track is unavailable in the resolving account region (Turkey storefront; may be a JP/US regional exclusive)'
-            : '此歌曲在解析账号所属地区（土耳其区）无资源或未上架（可能为日区/美区独占版权），无法转存');
-        }
-        throw new Error(isEn ? `Failed to parse track: ${rawMsg || 'HTTP ' + parseRes.status}` : `解析歌曲失败: ${rawMsg || 'HTTP ' + parseRes.status}`);
+        // 关键：webplayback 回退失败时必须保留并抛出回退的真实错误，绝不误判为地区无资源
+        if (wpFallbackErr) throw wpFallbackErr;
+        throw classifyUpstreamResponseError({
+          status: parseRes.status,
+          errorCode: parseErrorCode,
+          msg: rawMsg,
+          isEn,
+          defaultMsg: isEn ? `Failed to parse track: ${rawMsg || 'HTTP ' + parseRes.status}` : `解析歌曲失败: ${rawMsg || 'HTTP ' + parseRes.status}`
+        });
       }
     } else {
       const parseData = await parseRes.json();
       const variants = parseData.variants || [];
-      if (!variants.length) throw new Error(isEn ? 'No playable audio streams found (regional copyright restriction)' : '未找到可用的音频流（该地区可能无播放版权）');
+      if (!variants.length) {
+        throw createServiceError(
+          isEn ? 'Upstream returned no playable audio variants' : '上游未返回可用的音频流变体',
+          { statusCode: 502, errorCode: 'UPSTREAM_ERROR' }
+        );
+      }
 
       const base = (parseData.masterUrl || '').replace(/[^\/]+$/, '');
 
@@ -2684,7 +3269,7 @@ async function processTransfer(body, { signal } = {}) {
           : '该曲目暂无无损/杜比版本，已自动回退为 AAC 256kbps';
       }
 
-      audioHookUrl = `${HOOK_BASE}/${base}${selected.file_uri}`;
+      audioHookUrl = `${hookBase}/${base}${selected.file_uri}`;
       chosenFormatName = selected.group_id || selected.codecs || 'Lossless';
     }
   }
@@ -2692,12 +3277,17 @@ async function processTransfer(body, { signal } = {}) {
   // 确保 audioHookUrl 指向本地 HOOK_BASE (webplayback 回退路径不走此逻辑)
   let targetAudioUrl = audioHookUrl;
   if (targetAudioUrl && targetAudioUrl.startsWith('/')) {
-    targetAudioUrl = `${HOOK_BASE}${targetAudioUrl}`;
-  } else if (targetAudioUrl && !targetAudioUrl.startsWith('http://127.0.0.1:31408') && !targetAudioUrl.startsWith('http://localhost:31408')) {
-    // 如果是远程域名例如 https://example.com:3140/... 则转换为本地 127.0.0.1:31408
+    targetAudioUrl = `${hookBase}${targetAudioUrl}`;
+  } else if (
+    targetAudioUrl &&
+    !targetAudioUrl.startsWith(hookBase) &&
+    !targetAudioUrl.startsWith('http://127.0.0.1:31408') &&
+    !targetAudioUrl.startsWith('http://localhost:31408')
+  ) {
+    // 如果是远程域名例如 https://example.com:3140/... 则转换为本地 hookBase
     try {
       const u = new URL(targetAudioUrl);
-      targetAudioUrl = `${HOOK_BASE}${u.pathname}${u.search}`;
+      targetAudioUrl = `${hookBase}${u.pathname}${u.search}`;
     } catch {}
   }
 
@@ -2725,38 +3315,92 @@ async function processTransfer(body, { signal } = {}) {
       const decOut = path.join(transferTmpDir, 'wp.dec.m4a'); // cenc-tool 解密后的标准 m4a
       try {
         // 1. 从 HLS 按 byterange 有界流式重组加密 fMP4（含 init moov，ffmpeg -c copy 会丢）
-        await fetchCencFmp4(webplaybackM3u8, encOut);
+        await fetchCencFmp4(webplaybackM3u8, encOut, { signal, isEn });
 
-        // 2. Widevine CDM 换取真实 Content Key（python 脚本，约 0.5s）
+        // 2. Widevine CDM 换取真实 Content Key（python 脚本，约 0.5s；接入 signal 取消传播）
         let contentKey = '';
         try {
-          const { stdout } = await execFileAsync(WV_PY, [WV_KEY_SCRIPT, String(adamId)], {
+          const { stdout } = await execFileWithSignal(getWvPy(), [getWvKeyScript(), String(adamId)], {
             timeout: 30000,
-            maxBuffer: 1024 * 1024
+            maxBuffer: 1024 * 1024,
+            signal
           });
-          contentKey = stdout.trim();
+          contentKey = String(stdout || '').trim();
         } catch (keyErr) {
-          throw new Error(`获取解密密钥失败: ${(keyErr.stderr || keyErr.message || '').toString().trim().slice(0, 200)}`);
+          if (isAbortLikeError(keyErr, signal)) throw makeAbortError(signal?.reason || keyErr);
+          const detail = String(keyErr.stderr || keyErr.message || '').trim().slice(0, 240);
+          if (isTimeoutError(keyErr) || keyErr.killed) {
+            throw createServiceError(standardErrorMessage('UPSTREAM_TIMEOUT', isEn), {
+              statusCode: 504,
+              errorCode: 'UPSTREAM_TIMEOUT',
+              cause: keyErr
+            });
+          }
+          if (/REGION_UNAVAILABLE|\b451\b/i.test(detail)) {
+            throw createServiceError(standardErrorMessage('REGION_UNAVAILABLE', isEn), {
+              statusCode: 451,
+              errorCode: 'REGION_UNAVAILABLE',
+              cause: keyErr
+            });
+          }
+          if (/UPSTREAM_RATE_LIMITED|\b429\b/i.test(detail)) {
+            throw createServiceError(standardErrorMessage('UPSTREAM_RATE_LIMITED', isEn), {
+              statusCode: 429,
+              errorCode: 'UPSTREAM_RATE_LIMITED',
+              cause: keyErr
+            });
+          }
+          if (/SESSION_EXPIRED|\b503\b/i.test(detail)) {
+            throw createServiceError(standardErrorMessage('SESSION_EXPIRED', isEn), {
+              statusCode: 503,
+              errorCode: 'SESSION_EXPIRED',
+              cause: keyErr
+            });
+          }
+          throw createServiceError(`获取解密密钥失败: ${detail}`, {
+            statusCode: 500,
+            errorCode: 'DECRYPT_ERROR',
+            cause: keyErr
+          });
         }
         if (!/^[0-9a-fA-F]{32}$/.test(contentKey)) {
-          throw new Error('获取解密密钥失败: 返回的密钥格式非法');
+          throw createServiceError('获取解密密钥失败: 返回的密钥格式非法', {
+            statusCode: 500,
+            errorCode: 'DECRYPT_ERROR'
+          });
         }
 
-        // 3. cenc-tool 用真实 Key 解密为标准 m4a
-        await execFileAsync(CENC_TOOL_PATH, [encOut, contentKey, decOut], {
-          timeout: 120000,
-          maxBuffer: 10 * 1024 * 1024
-        });
+        // 3. cenc-tool 用真实 Key 解密为标准 m4a（接入 signal 取消传播）
+        try {
+          await execFileWithSignal(getCencToolPath(), [encOut, contentKey, decOut], {
+            timeout: 120000,
+            maxBuffer: 10 * 1024 * 1024,
+            signal
+          });
+        } catch (decErr) {
+          if (isAbortLikeError(decErr, signal)) throw makeAbortError(signal?.reason || decErr);
+          const detail = String(decErr.stderr || decErr.message || '').trim().slice(0, 200);
+          throw createServiceError(`CENC 解密失败: ${detail}`, {
+            statusCode: 500,
+            errorCode: 'DECRYPT_ERROR',
+            cause: decErr
+          });
+        }
         // 加密源已完成使命，立即删除削峰磁盘
         try { await fs.promises.unlink(encOut); } catch {}
 
-        // 4. 兜底校验：三段抽样解码（0s / 50% / 结尾前 2s），确保解密后音频全程可解码，
-        //    防止任何残留密文交付（只查开头 1 秒会漏掉中后段的未解密样本）。
+        // 4. 兜底校验：三段并发抽样解码（0s / 50% / 结尾前 2s），确保解密后音频全程可解码
         try {
-          await assertDecryptedAudioPlayable(decOut, `adamId=${adamId}`);
+          await assertDecryptedAudioPlayable(decOut, `adamId=${adamId}`, { signal });
         } catch (checkErr) {
+          if (isAbortLikeError(checkErr, signal)) throw makeAbortError(signal?.reason || checkErr);
           console.error(`[Cloud-Transfer] 解密校验拒绝交付 adamId=${adamId}: ${checkErr.message}`);
-          throw new Error('此歌曲解密校验失败，暂无法转存');
+          if (checkErr?.errorCode) throw checkErr;
+          throw createServiceError('此歌曲解密校验失败，暂无法转存', {
+            statusCode: 500,
+            errorCode: 'DECRYPT_ERROR',
+            cause: checkErr
+          });
         }
 
         // 5. 保留 decOut 路径直传下一步流式解碎片/注入标签，仅读头部 <=512KiB 抽 dec3，不再整首读回 RAM
@@ -2778,10 +3422,45 @@ async function processTransfer(body, { signal } = {}) {
     }
     const rawTmpPath = path.join(transferTmpDir, 'defrag_in.m4a');
     tempAudioInputPath = rawTmpPath;
-    return downloadUrlToFileWithDec3(targetAudioUrl, rawTmpPath, {
-      signal: withAbortSignal(300000),
-      extractDec3Box
-    });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (signal?.aborted) throw makeAbortError(signal.reason);
+      try {
+        return await downloadUrlToFileWithDec3(targetAudioUrl, rawTmpPath, {
+          signal: withAbortSignal(300000),
+          extractDec3Box
+        });
+      } catch (dlErr) {
+        try { await fs.promises.unlink(rawTmpPath); } catch {}
+        if (isAbortLikeError(dlErr, signal)) throw makeAbortError(signal?.reason || dlErr);
+        if (attempt === 0 && isTransientStreamError(dlErr)) {
+          console.warn(`[Cloud-Transfer] 音频拉流瞬时中断 (${dlErr.message})，600ms 后自动重试一次...`);
+          await sleepWithSignal(600, signal);
+          continue;
+        }
+        if (dlErr?.errorCode) throw dlErr;
+        if (isTimeoutError(dlErr)) {
+          throw createServiceError(standardErrorMessage('UPSTREAM_TIMEOUT', isEn), {
+            statusCode: 504,
+            errorCode: 'UPSTREAM_TIMEOUT',
+            cause: dlErr
+          });
+        }
+        const httpMatch = /HTTP\s+(\d{3})/.exec(String(dlErr.message || ''));
+        if (httpMatch) {
+          const code = Number(httpMatch[1]);
+          throw classifyUpstreamResponseError({
+            status: code,
+            msg: dlErr.message,
+            isEn
+          });
+        }
+        throw createServiceError(dlErr.message || (isEn ? 'Failed to stream audio' : '获取音频流失败'), {
+          statusCode: 502,
+          errorCode: 'UPSTREAM_ERROR',
+          cause: dlErr
+        });
+      }
+    }
   };
   // 仅下载歌词模式：跳过音频与封面拉流，避免浪费资源
   if (lyricsOnly) {
@@ -2879,7 +3558,7 @@ async function processTransfer(body, { signal } = {}) {
     if (!adamId) return { hasLyrics: false, isDynamic: false, lrc: '', plain: '', ttml: '' };
     try {
       const needsMeta = shouldTranslateLyrics || shouldRuby;
-      const lyricsUrl = `${HOOK_BASE}/lyrics/${adamId}${needsMeta ? '?language=zh-Hans-CN' : ''}`;
+      const lyricsUrl = `${hookBase}/lyrics/${adamId}${needsMeta ? '?language=zh-Hans-CN' : ''}`;
       const lRes = await fetch(lyricsUrl, { signal: withAbortSignal(16000) });
       if (!lRes.ok) {
         console.log(`[Cloud-Transfer] 歌词接口返回 ${lRes.status} (adamId=${adamId})`);
@@ -2933,7 +3612,7 @@ async function processTransfer(body, { signal } = {}) {
       for (const sf of ['us', 'gb', 'hk', 'tw', 'cn', 'tr']) {
         try {
           const enLang = catalogLangFor(sf, true);
-          const enRes = await fetch(`${HOOK_BASE}/amp/v1/catalog/${sf}/songs/${adamId}?l=${enLang}`, { signal: AbortSignal.timeout(3000) });
+          const enRes = await fetch(`${hookBase}/amp/v1/catalog/${sf}/songs/${adamId}?l=${enLang}`, { signal: withAbortSignal(3000) });
           if (enRes.ok) {
             const enData = await enRes.json();
             const enAttr = enData.data?.[0]?.attributes;
@@ -2960,7 +3639,7 @@ async function processTransfer(body, { signal } = {}) {
 
     if (adamId && isLikelyJapanese && (!meta.title || !/[\u3040-\u309F\u30A0-\u30FF]/.test(meta.title))) {
       try {
-        const jpRes = await fetch(`${HOOK_BASE}/amp/v1/catalog/jp/songs/${adamId}?l=ja`, { signal: AbortSignal.timeout(3000) });
+        const jpRes = await fetch(`${hookBase}/amp/v1/catalog/jp/songs/${adamId}?l=ja`, { signal: withAbortSignal(3000) });
         if (jpRes.ok) {
           const jData = await jpRes.json();
           const jAttr = jData.data?.[0]?.attributes;
@@ -2985,7 +3664,7 @@ async function processTransfer(body, { signal } = {}) {
       for (const sf of ['cn', 'us', 'hk', 'tw']) {
         try {
           const zhLang = catalogLangFor(sf, false);
-          const sfRes = await fetch(`${HOOK_BASE}/amp/v1/catalog/${sf}/songs/${adamId}?l=${zhLang}`, { signal: AbortSignal.timeout(3000) });
+          const sfRes = await fetch(`${hookBase}/amp/v1/catalog/${sf}/songs/${adamId}?l=${zhLang}`, { signal: withAbortSignal(3000) });
           if (sfRes.ok) {
             const sData = await sfRes.json();
             const sAttr = sData.data?.[0]?.attributes;
@@ -3257,6 +3936,7 @@ async function processTransfer(body, { signal } = {}) {
       splitMaxMB: Number(body.splitMaxMB || 0),
       folderId,
       token,
+      signal,
       chosenFormatName,
       qualityFallback,
       isEn,
@@ -3321,7 +4001,8 @@ async function processTransfer(body, { signal } = {}) {
       const upData = await uploadZipStreamToGofile(singleDir, null, finalZipName, {
         folderId,
         token,
-        timeoutMs: 180000
+        timeoutMs: 180000,
+        signal
       });
       const tEnd = performance.now();
       console.log(`[Cloud-Transfer] 🎉 单曲 ZIP 零落盘转存完成! 总耗时: ${((tEnd - t0) / 1000).toFixed(2)}s, 链接: ${upData.downloadPage}`);
@@ -3368,14 +4049,14 @@ async function processTransfer(body, { signal } = {}) {
       try {
         await fs.promises.writeFile(coverRawPath, coverBuf);
         // 使用 ffmpeg 压缩为标准 320x320 JPEG 缩略图 (Telegram Bot 官方规范：JPEG, <=320x320, <=200KB)
-        await execFileAsync('ffmpeg', [
+        await execFileWithSignal('ffmpeg', [
           '-y',
           '-v', 'error',
           '-i', coverRawPath,
           '-vf', 'scale=320:320:force_original_aspect_ratio=decrease',
           '-q:v', '2',
           thumbFilePath
-        ], { timeout: 10000 });
+        ], { timeout: 10000, signal });
       } catch (thumbErr) {
         console.warn('[Cloud-Transfer] 生成封面缩略图失败:', thumbErr.message);
         thumbFilePath = null;
@@ -3423,7 +4104,8 @@ async function processTransfer(body, { signal } = {}) {
       folderId,
       token,
       timeoutMs: 120000,
-      mimeType: 'audio/mp4'
+      mimeType: 'audio/mp4',
+      signal
     });
     currentParentFolder = resultData.parentFolder || folderId;
     currentGuestToken = resultData.guestToken || token;
@@ -3437,10 +4119,12 @@ async function processTransfer(body, { signal } = {}) {
           folderId: currentParentFolder,
           token: currentGuestToken,
           timeoutMs: 15000,
-          mimeType: lyricsMime
+          mimeType: lyricsMime,
+          signal
         });
         console.log(`[Cloud-Transfer] 同步上传独立歌词: ${lyricsFilename}`);
       } catch (e) {
+        if (isAbortLikeError(e, signal)) throw makeAbortError(signal?.reason || e);
         console.warn('[Cloud-Transfer] 歌词上传异常:', e.message);
       }
     }
@@ -3453,10 +4137,12 @@ async function processTransfer(body, { signal } = {}) {
           folderId: currentParentFolder,
           token: currentGuestToken,
           timeoutMs: 15000,
-          mimeType: extra.mime
+          mimeType: extra.mime,
+          signal
         });
         console.log(`[Cloud-Transfer] 同步上传独立歌词(附加): ${extra.filename}`);
       } catch (e) {
+        if (isAbortLikeError(e, signal)) throw makeAbortError(signal?.reason || e);
         console.warn('[Cloud-Transfer] 附加歌词上传异常:', e.message);
       }
     }
@@ -3937,8 +4623,8 @@ async function enrichMvMetaAndCover(adamId, rawMeta, { isEn, workDir, signal }) 
       if (signal?.aborted) break;
       try {
         const langTag = catalogLangFor(sf, isEn);
-        const res = await fetch(`${HOOK_BASE}/amp/v1/catalog/${sf}/music-videos/${encodeURIComponent(String(adamId))}?l=${langTag}`, {
-          signal: AbortSignal.timeout(4000)
+        const res = await fetch(`${getHookBase()}/amp/v1/catalog/${sf}/music-videos/${encodeURIComponent(String(adamId))}?l=${langTag}`, {
+          signal: combineAbortSignals(signal, 4000)
         });
         if (!res.ok) continue;
         const doc = await res.json().catch(() => null);
@@ -4066,7 +4752,8 @@ async function processMvTransfer(body, { signal } = {}) {
       audioUrl: audioUrl || undefined,
       preferSdr: Boolean(preferSdr),
       preferAtmos: Boolean(preferAtmos),
-      hookBase: HOOK_BASE,
+      hookBase: getHookBase(),
+      isEn,
       workDir: mvWorkDir,
       outputPath: scratchOut,
       meta,
@@ -4122,11 +4809,12 @@ async function processMvTransfer(body, { signal } = {}) {
       };
     }
 
-    // 云端直传 Gofile（fs.openAsBlob 流式上传，零堆压力）
+    // 云端直传 Gofile（精确 Content-Length 原生流式上传，零堆压力，支持 signal 中止）
     const gofileData = await uploadFileToGofile(scratchOut, mp4FileName, {
       folderId,
       token,
-      mimeType: 'video/mp4'
+      mimeType: 'video/mp4',
+      signal
     });
     return {
       ...gofileData,
@@ -4159,18 +4847,19 @@ async function handleMvTransferRequest(req, res, body, { u, clientIp, adminKey, 
 
   if (!adamIdRaw && !directUrl) {
     res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ status: 'error', error: isEn ? 'Missing adamId or directUrl' : '缺少 MV ID (adamId) 或视频直链' }));
+    res.end(JSON.stringify({ status: 'error', error: isEn ? 'Missing adamId or directUrl' : '缺少 MV ID (adamId) 或视频直链', errorCode: 'BAD_REQUEST' }));
     return;
   }
   if (adamIdRaw && !/^\d{1,20}$/.test(adamIdRaw)) {
     res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ status: 'error', error: 'Invalid adamId' }));
+    res.end(JSON.stringify({ status: 'error', error: 'Invalid adamId', errorCode: 'BAD_REQUEST' }));
     return;
   }
+  const hookBase = getHookBase();
   for (const [label, candidate] of [['directUrl', directUrl], ['videoUrl', videoUrl], ['audioUrl', audioUrl]]) {
-    if (candidate && !isAllowedAppleMediaUrl(candidate, HOOK_BASE)) {
+    if (candidate && !isAllowedAppleMediaUrl(candidate, hookBase)) {
       res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ status: 'error', error: `Disallowed ${label}` }));
+      res.end(JSON.stringify({ status: 'error', error: `Disallowed ${label}`, errorCode: 'BAD_REQUEST' }));
       return;
     }
   }
@@ -4239,12 +4928,7 @@ async function handleMvTransferRequest(req, res, body, { u, clientIp, adminKey, 
     if (reserved > 0) {
       try { refundWebQuota(clientIp, reserved, reqDateStr); } catch {}
     }
-    const rawMsg = err?.message || String(err);
-    console.error('[MV-Transfer] 错误:', rawMsg);
-    if (!res.writableEnded) {
-      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ status: 'error', error: rawMsg }));
-    }
+    sendStructuredError(res, err, { isEn, logPrefix: '[MV-Transfer]', defaultErrorCode: 'TRANSFER_ERROR' });
   }
 }
 
@@ -4728,18 +5412,7 @@ async function handleRequest(req, res) {
         webBatchQuotaLedger.delete(batchKey);
       }
 
-      const rawMsg = err.message || String(err);
-      const wrapperStuck = /terminated|internal error|Fairplay|KDCanProcessCKC|-42786/i.test(rawMsg);
-      console.error(wrapperStuck ? '[Cloud-Transfer] 错误(wrapper卡死):' : '[Cloud-Transfer] 错误:', rawMsg);
-      if (!res.writableEnded) {
-        const userErr = wrapperStuck
-          ? (isEn
-              ? `Decryption service (wrapper) temporarily stalled and was automatically restarted. Please retry in a moment. (${rawMsg.slice(0, 80)})`
-              : `解密鉴权服务(wrapper)临时卡死，已自动重启。请稍候重试本次下载。（原始: ${rawMsg.slice(0, 80)}）`)
-          : rawMsg;
-        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ status: 'error', error: userErr }));
-      }
+      sendStructuredError(res, err, { isEn, logPrefix: '[Cloud-Transfer]', defaultErrorCode: 'TRANSFER_ERROR' });
     }
     return;
   }
@@ -4767,7 +5440,17 @@ const server = http.createServer((req, res) => {
 // 这里在任务开始前预估所需空间，不足则直接拒绝并主动清理最旧的临时目录。
 const MIN_FREE_DISK_GB = parseFloat(process.env.MIN_FREE_DISK_GB || '8');
 // 磁盘守卫只允许清理「自己的」临时产物前缀；任意 .zip 必须足够旧（可能正是别人正在上传的包）
-const DISK_GUARD_OWN_PREFIXES = ['am_up_', 'am_defrag_', 'am_wp_'];
+const DISK_GUARD_OWN_PREFIXES = [
+  'am_up_',
+  'am_defrag_',
+  'am_defrag_out_',
+  'am_wp_',
+  'am_xfer_',
+  'am_single_',
+  'am_mv_',
+  'am_tg_',
+  'am_tg_mv_'
+];
 const DISK_GUARD_ZIP_MIN_AGE_MS = 30 * 60 * 1000; // 30 分钟
 // 主动清理 TTL：大专辑上传途中可能持续数十分钟，15 分钟会误删正在使用的会话/zip
 const TMP_CLEANUP_TTL_MS = 2 * 60 * 60 * 1000; // 2 小时
@@ -4841,6 +5524,7 @@ function isCleanableTmpEntry(entry) {
   if (/^(album_|playlist_|disco_|artist_|song_|batch_|disc_|discography_|am_single_|smoke_)[A-Za-z0-9_.-]*\.zip$/i.test(entry)) return true;
   // 各模式自建的临时产物目录/文件（崩溃残留也由这里兜底）
   return entry.startsWith('am_defrag_') ||
+    entry.startsWith('am_defrag_out_') ||
     entry.startsWith('am_tg_') ||
     entry.startsWith('am_up_') ||
     entry.startsWith('am_wp_') ||
@@ -4919,12 +5603,20 @@ function cleanupStaleSessions() {
   } catch {}
 }
 
-server.requestTimeout = 600000; // 10 分钟队列等待防护
-server.headersTimeout = 610000;
+server.requestTimeout = 1900000; // >30 分钟，对齐 adaptiveTimeout(1800000ms) 防大文件上传被 Node 自掐
+server.headersTimeout = 60000;
 server.keepAliveTimeout = 60000;
 
 export {
   server,
+  createServiceError,
+  isMvWebplaybackUrl,
+  isTransientStreamError,
+  getGofileServer,
+  markGofileServerFailed,
+  _resetGofileServerState,
+  assertDecryptedAudioPlayable,
+  DISK_GUARD_OWN_PREFIXES,
   tagMp4,
   defragMp4Buffer,
   defragAndTagMp4File,
@@ -4980,12 +5672,30 @@ if (process.env.AM_CLOUD_NO_LISTEN !== '1') {
     }, 15 * 1000).unref();
   });
 
-  // 全局异常与未处理 Promise 拒绝守护，确保服务 7x24 小时稳定在线，永不崩溃闪退
-  process.on('uncaughtException', err => {
-    console.error('[am-cloud] 全局未捕获异常 (已拦截，服务维持稳定运行):', err);
+  // 仅放行已知无害的底层 socket 断开错误；编程级致命异常不再无限吞掉，记录日志后优雅退出交给 systemd 3 秒拉起
+  const BENIGN_SOCKET_ERR_CODES = new Set([
+    'EPIPE',
+    'ECONNRESET',
+    'ERR_STREAM_PREMATURE_CLOSE'
+  ]);
+  let fatalExitScheduled = false;
+  process.on('uncaughtException', (err) => {
+    const code = err?.code || err?.cause?.code || '';
+    if (BENIGN_SOCKET_ERR_CODES.has(code)) {
+      console.warn(`[am-cloud] 忽略无害底层 socket 异常 (${code}):`, err?.message || err);
+      return;
+    }
+    console.error('[am-cloud] 致命未捕获异常，准备优雅退出交由 systemd 拉起:', err);
+    if (fatalExitScheduled) return;
+    fatalExitScheduled = true;
+    try {
+      server.close(() => process.exit(1));
+    } catch {}
+    const forceExitTimer = setTimeout(() => process.exit(1), 3000);
+    forceExitTimer.unref?.();
   });
-  process.on('unhandledRejection', (reason, promise) => {
-    console.error('[am-cloud] 全局未捕获 Promise 拒绝 (已拦截):', reason);
+  process.on('unhandledRejection', (reason) => {
+    console.error('[am-cloud] 全局未捕获 Promise 拒绝:', reason);
   });
 }
 
