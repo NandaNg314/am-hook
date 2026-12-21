@@ -746,31 +746,45 @@ function safeCaption(str, max = 1000) {
   return safeHtmlTruncate(str, max, '...');
 }
 
-// ==================== 流量统计与监控 (Oracle 10TB 配额实时监控) ====================
+// ==================== 流量统计与监控 (法国不限流量节点实时监控) ====================
 function getTrafficStats() {
   let rxBytes = 0;
   let txBytes = 0;
+  let todayRxBytes = 0;
+  let todayTxBytes = 0;
 
-  // 1. 优先尝试从 vnstat 获取精准月度流量
+  // 1. 优先从 vnstat 获取本月及今日精准流量（自动匹配 eth0 或主网卡）
   try {
-    const raw = execSync('vnstat --json m -i enp0s6', { timeout: 1500, stdio: ['ignore', 'pipe', 'ignore'] }).toString();
+    const raw = execSync('vnstat --json', { timeout: 1500, stdio: ['ignore', 'pipe', 'ignore'] }).toString();
     const data = JSON.parse(raw);
-    const iface = data.interfaces?.find(i => i.name === 'enp0s6') || data.interfaces?.[0];
-    const currentMonth = new Date().getMonth() + 1;
-    const m = iface?.traffic?.month?.find(x => x.date?.month === currentMonth) || iface?.traffic?.month?.[0];
+    const iface = data.interfaces?.find(i => i.name === 'eth0')
+      || data.interfaces?.find(i => i.name === 'enp0s6')
+      || data.interfaces?.[0];
+    const now = new Date();
+    const curYear = now.getUTCFullYear();
+    const curMonth = now.getUTCMonth() + 1;
+    const curDay = now.getUTCDate();
+    const m = iface?.traffic?.month?.find(x => x.date?.year === curYear && x.date?.month === curMonth)
+      || iface?.traffic?.month?.slice(-1)[0];
     if (m && (m.tx || m.rx)) {
       rxBytes = m.rx || 0;
       txBytes = m.tx || 0;
     }
+    const d = iface?.traffic?.day?.find(x => x.date?.year === curYear && x.date?.month === curMonth && x.date?.day === curDay)
+      || iface?.traffic?.day?.slice(-1)[0];
+    if (d && (d.tx || d.rx)) {
+      todayRxBytes = d.rx || 0;
+      todayTxBytes = d.tx || 0;
+    }
   } catch {}
 
-  // 2. 降级方案：从 /proc/net/dev 读取网卡实时总流量
+  // 2. 降级方案：从 /proc/net/dev 读取物理网卡实时累计流量
   if (!txBytes && !rxBytes) {
     try {
       if (fs.existsSync('/proc/net/dev')) {
         const lines = fs.readFileSync('/proc/net/dev', 'utf8').split('\n');
         for (const line of lines) {
-          if (line.includes('enp0s6:')) {
+          if (line.includes('eth0:') || line.includes('enp0s6:')) {
             const parts = line.split(':')[1].trim().split(/\s+/);
             rxBytes = Number(parts[0]) || 0;
             txBytes = Number(parts[8]) || 0;
@@ -781,22 +795,21 @@ function getTrafficStats() {
     } catch {}
   }
 
-  const txGB = Number((txBytes / (1024 * 1024 * 1024)).toFixed(2));
-  const rxGB = Number((rxBytes / (1024 * 1024 * 1024)).toFixed(2));
-  const maxQuotaGB = 10240; // 10TB
-  const remainingGB = Math.max(0, Number((maxQuotaGB - txGB).toFixed(2)));
-  const usagePercent = Number(((txGB / maxQuotaGB) * 100).toFixed(2));
-
-  const filledBlocks = Math.min(10, Math.floor(usagePercent / 10));
-  const progressBar = '█'.repeat(filledBlocks) + '░'.repeat(10 - filledBlocks);
+  const toGB = (b) => Number((b / (1024 * 1024 * 1024)).toFixed(2));
+  const txGB = toGB(txBytes);
+  const rxGB = toGB(rxBytes);
+  const totalGB = Number((txGB + rxGB).toFixed(2));
+  const todayTxGB = toGB(todayTxBytes);
+  const todayRxGB = toGB(todayRxBytes);
+  const todayTotalGB = Number((todayTxGB + todayRxGB).toFixed(2));
 
   return {
     txGB,
     rxGB,
-    maxQuotaGB,
-    remainingGB,
-    usagePercent,
-    progressBar
+    totalGB,
+    todayTxGB,
+    todayRxGB,
+    todayTotalGB
   };
 }
 
@@ -8300,18 +8313,17 @@ async function handleUpdate(update) {
         const msgText =
 `📊 <b>VPS Bandwidth & Quota Monitor</b>
 
-📡 <b>Oracle Cloud (OCI) Monthly Bandwidth:</b>
-• Progress: [<code>${stats.progressBar}</code>] <code>${stats.usagePercent}%</code>
-• Outbound (TX): <code>${stats.txGB} GB</code> / <code>${stats.maxQuotaGB} GB (10TB)</code>
-• Remaining Quota: <code>${stats.remainingGB} GB</code>
-• Inbound (RX): <code>${stats.rxGB} GB</code> (✨ Free & unlimited on OCI)
+📡 <b>France Node (OVH Unlimited) Traffic Stats:</b>
+• Today: TX <code>${stats.todayTxGB} GB</code> · RX <code>${stats.todayRxGB} GB</code> · Total <code>${stats.todayTotalGB} GB</code>
+• This Month: TX <code>${stats.txGB} GB</code> · RX <code>${stats.rxGB} GB</code> · Total <code>${stats.totalGB} GB</code>
+• Bandwidth Cap: <code>♾️ Unlimited</code>
 
 👤 <b>Your Account & Daily Quota:</b>
 • Role: ${roleText}
 ${quotaText}
 
 💡 <b>Bandwidth Notes:</b>
-1. <b>Inbound (Apple Music -> VPS)</b>: 100% free and does not count toward the 10TB outbound cap.
+1. <b>Unlimited Bandwidth</b>: The new France VPS has no monthly traffic cap; stats above track real-time server consumption.
 2. <b>Instant Delivery</b>: Cached tracks/albums are forwarded directly inside Telegram with <b>0 bytes of VPS upload</b> and <b>0 quota cost</b>.`;
 
         await tgCall('sendMessage', {
@@ -8328,22 +8340,21 @@ ${quotaText}
         : `• 今日已用：<code>${userQuota.current} / ${userQuota.max} 首</code> (剩余 <code>${userQuota.remaining}</code> 首)\n• 计算口径：<code>单曲 / 专辑 / 歌单 / 歌手全辑 共用同一份额度</code>\n• 歌手全辑：<code>✅ 可用</code>\n• 冷却间隔：<code>5 秒/次</code>`;
 
       const msgText = 
-`📊 <b>VPS 服务器带宽与使用配额监控</b>
+`📊 <b>VPS 服务器流量与使用配额监控</b>
 
-📡 <b>甲骨文云 (OCI) 带宽统计：</b>
-• 进度条：[<code>${stats.progressBar}</code>] <code>${stats.usagePercent}%</code>
-• 本月出站 (上行)：<code>${stats.txGB} GB</code> / <code>${stats.maxQuotaGB} GB (10TB)</code>
-• 剩余出站额度：<code>${stats.remainingGB} GB</code>
-• 服务器入站 (下行)：<code>${stats.rxGB} GB</code> (✨ 甲骨文云入站完全免费且不限量)
+📡 <b>法国节点 (OVH 不限流量) 消耗统计：</b>
+• 今日消耗：出站 <code>${stats.todayTxGB} GB</code> · 入站 <code>${stats.todayRxGB} GB</code> · 合计 <code>${stats.todayTotalGB} GB</code>
+• 本月累计：出站 <code>${stats.txGB} GB</code> · 入站 <code>${stats.rxGB} GB</code> · 合计 <code>${stats.totalGB} GB</code>
+• 流量上限：<code>♾️ 不限流量 (Unlimited)</code>
 
 👤 <b>您的当前身份与配额：</b>
 • 用户身份：${roleText}
 ${quotaText}
 
 💡 <b>带宽流量小科普：</b>
-1. <b>入站流量 (Apple Music -> VPS)</b>：完全免费且无上限，不会扣除 10TB 额度。
+1. <b>不限流量服务器</b>：已迁移至法国 OVH 不限流量节点，双向无月度额度限制，此处实时记录流量消耗。
 2. <b>秒传直发</b>：库内已有的单曲和全辑直接通过 Telegram 数据中心转发，<b>0 字节 VPS 上传带宽消耗</b>。
-3. <b>仅全新上传</b>：只有 VPS 首次向 Telegram 上传新音乐才会消耗 VPS 出站带宽。`;
+3. <b>仅全新上传</b>：只有 VPS 首次向 Telegram 上传新音乐才会消耗服务器出站带宽。`;
 
       await tgCall('sendMessage', {
         chat_id: chatId,

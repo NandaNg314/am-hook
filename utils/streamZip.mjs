@@ -292,15 +292,18 @@ function escapeMultipartParam(str) {
 }
 
 /**
- * 将 `planStoredZip` 包装为精确 `Content-Length` 的 `multipart/form-data` 流并 POST 到指定 URL。
- * 全程零 `.zip` 临时文件落盘、恒定 ~256KiB 内存占用。
+ * 内部通用精确 `Content-Length` multipart/form-data 流式上传引擎。
+ * 按顺序写入表单文本字段 → 实体文件/压缩流 → 尾边界，发生超时、超限或早回响应时立即销毁底层流。
  */
-export function postMultipartZipStream(urlStr, plan, {
+function postMultipartStream(urlStr, {
+  totalSize,
+  createBodyStream,
   fileName,
   fields = {},
-  mimeType = 'application/zip',
+  mimeType = 'application/octet-stream',
   timeoutMs = 300000,
-  maxResponseBytes = 2 * 1024 * 1024
+  maxResponseBytes = 2 * 1024 * 1024,
+  label = '流式'
 } = {}) {
   const boundary = `----AmHookZipBoundary${crypto.randomBytes(12).toString('hex')}`;
   const prefixParts = [];
@@ -321,25 +324,23 @@ export function postMultipartZipStream(urlStr, plan, {
   );
   const prefixBuf = Buffer.concat(prefixParts);
   const suffixBuf = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8');
-  const contentLength = prefixBuf.length + plan.totalSize + suffixBuf.length;
+  const contentLength = prefixBuf.length + totalSize + suffixBuf.length;
 
   const url = new URL(urlStr);
   const client = url.protocol === 'http:' ? http : https;
 
   return new Promise((resolve, reject) => {
     let settled = false;
-    let zipStream = null;
+    let bodyStream = null;
     let timer = null;
     const finish = (err, res) => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
-      // Stop producing ZIP bytes as soon as the exchange is settled. On a
-      // successful normal response the request already ended; on an early
-      // error response (e.g. 413) this prevents background streaming / leaks.
-      if (zipStream) {
-        try { zipStream.destroy(); } catch {}
-        zipStream = null;
+      // 响应结算后立即中止上游读流，防止早回错误（如 413）时继续后台空读磁盘
+      if (bodyStream) {
+        try { bodyStream.destroy(); } catch {}
+        bodyStream = null;
       }
       if (err) {
         try { req.destroy(); } catch {}
@@ -368,7 +369,7 @@ export function postMultipartZipStream(urlStr, plan, {
           if (settled) return;
           responseBytes += c.length;
           if (responseBytes > maxResponseBytes) {
-            finish(new Error(`流式 ZIP 上传响应体过大 (>${maxResponseBytes} bytes)`));
+            finish(new Error(`${label}上传响应体过大 (>${maxResponseBytes} bytes)`));
             res.destroy();
             return;
           }
@@ -376,7 +377,7 @@ export function postMultipartZipStream(urlStr, plan, {
         });
         res.on('error', (err) => finish(err));
         res.on('close', () => {
-          if (!settled && !res.complete) finish(new Error('流式 ZIP 上传响应中断'));
+          if (!settled && !res.complete) finish(new Error(`${label}上传响应中断`));
         });
         res.on('end', () => {
           const text = Buffer.concat(chunks).toString('utf8');
@@ -386,13 +387,13 @@ export function postMultipartZipStream(urlStr, plan, {
     );
 
     timer = setTimeout(() => {
-      const err = new Error(`流式 ZIP 上传超时 (${Math.round(timeoutMs / 1000)}s)`);
+      const err = new Error(`${label}上传超时 (${Math.round(timeoutMs / 1000)}s)`);
       finish(err);
     }, timeoutMs);
 
     req.on('error', (err) => finish(err));
 
-    // 按顺序写入：multipart 头部 → 纯流式 ZIP → multipart 尾边界
+    // 按顺序写入：multipart 头部 → 纯流式主体 → multipart 尾边界
     (async () => {
       try {
         await new Promise((r, j) => {
@@ -416,14 +417,87 @@ export function postMultipartZipStream(urlStr, plan, {
           req.once('error', onErr);
         });
         if (settled) return;
-        zipStream = createStoredZipStream(plan);
-        await pipeline(zipStream, req, { end: false });
-        zipStream = null;
+        bodyStream = createBodyStream();
+        await pipeline(bodyStream, req, { end: false });
+        bodyStream = null;
         if (settled) return;
         req.end(suffixBuf);
       } catch (err) {
         finish(err);
       }
     })();
+  });
+}
+
+/**
+ * 将 `planStoredZip` 包装为精确 `Content-Length` 的 `multipart/form-data` 流并 POST 到指定 URL。
+ * 全程零 `.zip` 临时文件落盘、恒定 ~256KiB 内存占用。
+ */
+export function postMultipartZipStream(urlStr, plan, {
+  fileName,
+  fields = {},
+  mimeType = 'application/zip',
+  timeoutMs = 300000,
+  maxResponseBytes = 2 * 1024 * 1024
+} = {}) {
+  return postMultipartStream(urlStr, {
+    totalSize: plan.totalSize,
+    createBodyStream: () => createStoredZipStream(plan),
+    fileName,
+    fields,
+    mimeType,
+    timeoutMs,
+    maxResponseBytes,
+    label: '流式 ZIP '
+  });
+}
+
+/**
+ * 将磁盘上的单个文件以精确 `Content-Length` 的 `multipart/form-data` 原生流式 POST 到指定 URL。
+ * 替代 `fetch + FormData + fs.openAsBlob`，恒定 ~256KiB 读缓冲，避免 undici/glibc 堆叠内存峰值。
+ */
+export async function postMultipartFileStream(urlStr, filePath, {
+  fileName,
+  fields = {},
+  mimeType = 'application/octet-stream',
+  timeoutMs = 300000,
+  maxResponseBytes = 2 * 1024 * 1024,
+  highWaterMark = 256 * 1024
+} = {}) {
+  const stat = await fs.promises.stat(filePath);
+  if (!stat.isFile()) {
+    throw new Error(`流式上传目标不是常规文件: ${filePath}`);
+  }
+  const expectedSize = stat.size;
+  const resolvedName = fileName || path.basename(filePath);
+
+  return postMultipartStream(urlStr, {
+    totalSize: expectedSize,
+    createBodyStream: () => {
+      async function* generateFileChunks() {
+        let streamed = 0;
+        const rs = fs.createReadStream(filePath, { highWaterMark });
+        try {
+          for await (const chunk of rs) {
+            streamed += chunk.length;
+            yield chunk;
+          }
+        } finally {
+          if (!rs.destroyed) {
+            try { rs.destroy(); } catch {}
+          }
+        }
+        if (streamed !== expectedSize) {
+          throw new Error(`流式单文件校验失败: ${resolvedName} 大小变化 (${streamed} !== ${expectedSize})`);
+        }
+      }
+      return Readable.from(generateFileChunks());
+    },
+    fileName: resolvedName,
+    fields,
+    mimeType,
+    timeoutMs,
+    maxResponseBytes,
+    label: '流式单文件'
   });
 }

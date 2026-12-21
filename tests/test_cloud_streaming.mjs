@@ -29,6 +29,7 @@ const {
   validateDefragged,
   stripBitrateBox,
   packZipFolder,
+  uploadFileToGofile,
   uploadZipStreamToGofile,
   fetchCencFmp4
 } = await import('../cloud-service.mjs');
@@ -41,7 +42,7 @@ const {
   scanTopLevelMp4Boxes
 } = await import('../utils/mp4Stream.mjs');
 
-const { planStoredZip, postMultipartZipStream } = await import('../utils/streamZip.mjs');
+const { planStoredZip, postMultipartZipStream, postMultipartFileStream } = await import('../utils/streamZip.mjs');
 
 const execFileAsync = promisify(execFile);
 
@@ -313,6 +314,139 @@ async function testMultipartResponseCap() {
   console.log('✔ multipart 响应体上限保护通过');
 }
 
+async function testSingleFileStreamingUploadAndRetry() {
+  console.log('3d. 验证 uploadFileToGofile 单文件流式上传（精确 Content-Length + 502 自动重试 + 逐字节校验）...');
+  const dir = await makeTempDir('am_single_up_');
+  const filePath = path.join(dir, 'sample_mv_1080p.mp4');
+  const payload = crypto.randomBytes(8 * 1024 * 1024 + 321);
+  await fs.promises.writeFile(filePath, payload);
+
+  let attempts = 0;
+  let capturedContentLength = 0;
+  let capturedBytes = 0;
+  let capturedParts = null;
+
+  const srv = http.createServer((req, res) => {
+    attempts++;
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks);
+      if (attempts === 1) {
+        res.writeHead(502, { 'Content-Type': 'text/plain' });
+        res.end('Bad Gateway');
+        return;
+      }
+      assert.ok(req.headers['content-length'], '单文件流式上传必须携带精确 Content-Length');
+      assert.notEqual(req.headers['transfer-encoding'], 'chunked', '单文件流式上传不应使用 chunked');
+      capturedContentLength = Number(req.headers['content-length']);
+      capturedBytes = body.length;
+      capturedParts = parseMultipartSingleFile(body, req.headers['content-type']);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        status: 'ok',
+        data: {
+          downloadPage: 'https://gofile.io/d/mockSingle01',
+          parentFolder: 'folder-mv-1',
+          guestToken: 'tok-mv-1',
+          fileId: 'file-mv-001'
+        }
+      }));
+    });
+  });
+
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  try {
+    const up = await uploadFileToGofile(filePath, '测试 MV [1080p].mp4', {
+      folderId: 'folder-mv-1',
+      token: 'tok-mv-1',
+      mimeType: 'video/mp4',
+      endpointOverride: `http://127.0.0.1:${srv.address().port}/contents/uploadfile`
+    });
+    assert.equal(attempts, 2, '首次 502 后应自动重试一次并成功');
+    assert.equal(capturedBytes, capturedContentLength, '发送总字节数必须严格等于 Content-Length');
+    assert.equal(up.downloadPage, 'https://gofile.io/d/mockSingle01');
+    const filePart = capturedParts.find((p) => p.hdr.includes('name="file"'));
+    const folderPart = capturedParts.find((p) => p.hdr.includes('name="folderId"'));
+    const tokenPart = capturedParts.find((p) => p.hdr.includes('name="token"'));
+    assert.ok(filePart && folderPart && tokenPart);
+    assert.equal(folderPart.body.toString('utf8'), 'folder-mv-1');
+    assert.equal(tokenPart.body.toString('utf8'), 'tok-mv-1');
+    assert.equal(Buffer.compare(filePart.body, payload), 0, '单文件流式上传收到的字节必须与原文件完全一致');
+  } finally {
+    await new Promise((r) => srv.close(r));
+    await fs.promises.rm(dir, { recursive: true, force: true });
+  }
+  console.log('✔ uploadFileToGofile 单文件流式上传与重试校验通过');
+}
+
+async function testSingleFileEarly413AndResponseCap() {
+  console.log('3e. 验证 postMultipartFileStream 早回 413 干净清理与响应体上限保护...');
+  const dir = await makeTempDir('am_single_guard_');
+  const filePath = path.join(dir, 'large_dummy.bin');
+  await fs.promises.writeFile(filePath, Buffer.alloc(4 * 1024 * 1024, 0x37));
+
+  const unhandled = [];
+  const onUnhandled = (e) => unhandled.push(e);
+  process.on('unhandledRejection', onUnhandled);
+
+  // 1) 早回 413 并关闭连接（不读取完整个上传体）
+  const srv413 = http.createServer((req, res) => {
+    res.writeHead(413, { 'Content-Type': 'application/json', Connection: 'close' });
+    res.end(JSON.stringify({ status: 'error-too-large' }));
+    req.destroy();
+  });
+  await new Promise((r) => srv413.listen(0, '127.0.0.1', r));
+  try {
+    let earlyRes = null;
+    let earlyErr = null;
+    try {
+      earlyRes = await postMultipartFileStream(`http://127.0.0.1:${srv413.address().port}/upload`, filePath, {
+        fileName: 'large_dummy.bin',
+        timeoutMs: 5000
+      });
+    } catch (e) {
+      earlyErr = e;
+    }
+    if (earlyRes) {
+      assert.equal(earlyRes.status, 413);
+      assert.equal(earlyRes.ok, false);
+    } else {
+      assert.ok(earlyErr, '早回 413 应干净返回 413 或抛出连接中止错误');
+    }
+  } finally {
+    await new Promise((r) => srv413.close(r));
+  }
+
+  // 2) 响应体超出 maxResponseBytes（3 MiB > 2 MiB）
+  const srvCap = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(Buffer.alloc(3 * 1024 * 1024, 0x20));
+    });
+  });
+  await new Promise((r) => srvCap.listen(0, '127.0.0.1', r));
+  try {
+    let capErr = null;
+    try {
+      await postMultipartFileStream(`http://127.0.0.1:${srvCap.address().port}/upload`, filePath, {
+        fileName: 'large_dummy.bin',
+        timeoutMs: 5000
+      });
+    } catch (e) {
+      capErr = e;
+    }
+    assert.ok(capErr && /响应体过大/.test(capErr.message), '超过 maxResponseBytes 的响应必须被拒绝');
+  } finally {
+    await new Promise((r) => srvCap.close(r));
+    process.off('unhandledRejection', onUnhandled);
+    await fs.promises.rm(dir, { recursive: true, force: true });
+  }
+  assert.equal(unhandled.length, 0, '不得产生任何 unhandledRejection');
+  console.log('✔ postMultipartFileStream 早回 413 清理与响应上限保护通过');
+}
+
 async function testCencFmp4StreamingRange() {
   console.log('3c. 验证 CENC fMP4 分片流式读取：CDN 忽略 Range 返回无限 200 流时仍按窗口截取并及时取消...');
   const initBody = Buffer.from(Array.from({ length: 64 }, (_, i) => (i + 1) & 0xff));
@@ -573,6 +707,8 @@ async function main() {
   await testExclusiveAsyncAllocation();
   await testStreamingZipAndMultipartUpload();
   await testMultipartResponseCap();
+  await testSingleFileStreamingUploadAndRetry();
+  await testSingleFileEarly413AndResponseCap();
   await testCencFmp4StreamingRange();
   await testStreamingMp4AgainstLegacyAndAtmos();
   console.log('\n🎉 am-cloud 全部流式与内存/磁盘优化测试通过！');

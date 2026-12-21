@@ -33,7 +33,8 @@ import {
 import {
   planStoredZip,
   writeStoredZipFile,
-  postMultipartZipStream
+  postMultipartZipStream,
+  postMultipartFileStream
 } from './utils/streamZip.mjs';
 import {
   isAllowedAppleMediaUrl,
@@ -550,34 +551,34 @@ const GOFILE_MAX_PART_BYTES = 3.8 * 1024 * 1024 * 1024;
  * 注意：Gofile 无「预先建空文件夹」的公开端点；游客首次上传时服务端会自动建好文件夹，
  * 后续文件把该 folderId/token 传回来即可全部归集到同一分享页。
  */
-async function uploadFileToGofile(filePath, fileName, { folderId, token, timeoutMs = 300000, mimeType = 'application/zip' } = {}) {
+async function uploadFileToGofile(
+  filePath,
+  fileName,
+  { folderId, token, timeoutMs = 300000, mimeType = 'application/zip', endpointOverride = null } = {}
+) {
   let statSize = 0;
-  try { statSize = fs.statSync(filePath).size; } catch {}
+  try {
+    statSize = (await fs.promises.stat(filePath)).size;
+  } catch {}
   // 按文件体积动态放宽超时（最低保底 timeoutMs，按 512KB/s 保守估算，上限 30 分钟）
   const adaptiveTimeout = Math.min(1800000, Math.max(timeoutMs, 120000 + Math.ceil(statSize / (512 * 1024)) * 1000));
 
   let lastErr = null;
   for (let attempt = 1; attempt <= 2; attempt++) {
-    const srv = await getGofileServer();
+    const srv = endpointOverride ? 'custom' : await getGofileServer();
+    const targetUrl = endpointOverride || `https://${srv}.gofile.io/contents/uploadfile`;
     try {
-      const form = new FormData();
-      // 使用 fs.openAsBlob 流式传输，不占用任何 Node.js 堆内存，彻底杜绝大包 OOM
-      const blob = await fs.openAsBlob(filePath, { type: mimeType });
-      form.append('file', blob, fileName);
-      if (folderId) form.append('folderId', folderId);
-      if (token) form.append('token', token);
-
-      const upRes = await fetch(`https://${srv}.gofile.io/contents/uploadfile`, {
-        method: 'POST',
-        body: form,
-        signal: AbortSignal.timeout(adaptiveTimeout)
+      const upRes = await postMultipartFileStream(targetUrl, filePath, {
+        fileName,
+        fields: { folderId, token },
+        mimeType,
+        timeoutMs: adaptiveTimeout
       });
-      const raw = await upRes.text();
       let upData;
       try {
-        upData = JSON.parse(raw);
+        upData = JSON.parse(upRes.text);
       } catch {
-        throw new Error(`Gofile 返回非 JSON 响应 (HTTP ${upRes.status}): ${raw.slice(0, 160)}`);
+        throw new Error(`Gofile 返回非 JSON 响应 (HTTP ${upRes.status}): ${String(upRes.text || '').slice(0, 160)}`);
       }
       if (!upRes.ok || upData.status !== 'ok') {
         throw new Error(`Gofile 上传失败: ${upData.status || `HTTP ${upRes.status}`}`);
@@ -586,8 +587,10 @@ async function uploadFileToGofile(filePath, fileName, { folderId, token, timeout
     } catch (err) {
       lastErr = err;
       // 节点失效时清空缓存，重试前重选新节点
-      cachedServer = null;
-      serverExpiresAt = 0;
+      if (!endpointOverride) {
+        cachedServer = null;
+        serverExpiresAt = 0;
+      }
       if (attempt === 1) {
         console.warn(`[Gofile] 节点 ${srv} 上传失败(${err.message})，正在重选节点重试...`);
       }
@@ -4933,6 +4936,7 @@ export {
   setCachedCover,
   getCoverCacheStats,
   packZipFolder,
+  uploadFileToGofile,
   uploadZipStreamToGofile,
   fetchCencFmp4,
   sanitizeFilename,
