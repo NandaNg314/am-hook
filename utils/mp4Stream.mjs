@@ -277,16 +277,41 @@ async function readFileSlice(filePath, start, length) {
 }
 
 /**
- * 将 `srcPath` 的 [start, end) 字节区间按 256KiB 块流式追加到已打开的 `WriteStream`。
+ * 将 `srcPath` 的 [start, end) 字节区间按单个复用 256KiB 缓冲流式追加到已打开的 `WriteStream`。
+ * 复用单块缓冲并等待每块 write 回调落盘后再读取下一块，恒定 ~256KiB 堆外内存占用，
+ * 避免 `createReadStream` 每块新分 256KiB ArrayBuffer 在 GC 触发前累积 1x 文件大小峰值。
  */
 async function pipeFileRangeToStream(srcPath, start, end, destStream) {
   if (end <= start) return;
-  const rs = fs.createReadStream(srcPath, {
-    start,
-    end: end - 1,
-    highWaterMark: 256 * 1024
-  });
-  await pipeline(rs, destStream, { end: false });
+  const CHUNK_SIZE = 256 * 1024;
+  const buf = Buffer.allocUnsafe(CHUNK_SIZE);
+  const fh = await fs.promises.open(srcPath, 'r');
+  try {
+    let pos = start;
+    while (pos < end) {
+      const toRead = Math.min(CHUNK_SIZE, end - pos);
+      const { bytesRead } = await fh.read(buf, 0, toRead, pos);
+      if (bytesRead <= 0) {
+        throw new Error(`流式追加 MP4 区间意外到达 EOF: offset=${pos}, expectedEnd=${end}`);
+      }
+      const slice = bytesRead === CHUNK_SIZE ? buf : buf.subarray(0, bytesRead);
+      await new Promise((resolve, reject) => {
+        const onErr = (err) => {
+          destStream.removeListener('error', onErr);
+          reject(err);
+        };
+        destStream.once('error', onErr);
+        destStream.write(slice, (err) => {
+          destStream.removeListener('error', onErr);
+          if (err) reject(err);
+          else resolve();
+        });
+      });
+      pos += bytesRead;
+    }
+  } finally {
+    await fh.close();
+  }
 }
 
 function makeFakeMdatHeader(hdrLen) {
